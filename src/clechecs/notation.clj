@@ -49,15 +49,15 @@
   [pos legal {:keys [from to promo] :as move}]
   (let [piece (get-in pos [:board from])]
     (cond
-               (castling-move? pos move) (if (> to from) "O-O" "O-O-O")
-               (= :P (kind piece)) (str (when (capture? pos move) (file-char from))
-                                        (when (capture? pos move) "x")
-                                        (p/sq-name to)
-                                        (when promo (str "=" (str/upper-case (name promo)))))
-               :else (str (piece-letter (kind piece))
-                          (disambiguation pos legal move)
-                          (when (capture? pos move) "x")
-                          (p/sq-name to)))))
+      (castling-move? pos move) (if (> to from) "O-O" "O-O-O")
+      (= :P (kind piece)) (str (when (capture? pos move) (file-char from))
+                               (when (capture? pos move) "x")
+                               (p/sq-name to)
+                               (when promo (str "=" (str/upper-case (name promo)))))
+      :else (str (piece-letter (kind piece))
+                 (disambiguation pos legal move)
+                 (when (capture? pos move) "x")
+                 (p/sq-name to)))))
 
 (defn san
   "Standard algebraic notation for a legal `move` of `pos`."
@@ -179,6 +179,7 @@
               (let [end (skip-to s i \newline)
                     [_ k v] (re-find tag-re (subs s i end))]
                 (recur end (if k (assoc tags k (str/replace v #"\\(.)" "$1")) tags) moves true)))
+            (and (= \% c) line-start?) (recur (skip-to s i \newline) tags moves true)
             (= \{ c) (recur (skip-to s i \}) tags moves false)
             (= \; c) (recur (skip-to s i \newline) tags moves false)
             (= \( c) (recur (skip-variation s (inc i)) tags moves false)
@@ -191,12 +192,15 @@
                           (recur (inc j))
                           j))
                   word (subs s i end)]
-              (cond
-                (result-tokens word) {:tags tags :moves moves}
-                :else
-                (let [text (str/replace word #"^\d+\.*" "")]
-                  (recur (max end (inc i)) tags
-                         (if (str/blank? text) moves (conj moves text)) false))))))))))
+              (if (result-tokens word)
+                {:tags tags :moves moves}
+                (let [[_ glued result] (re-matches #"(.+?)(1-0|0-1|1/2-1/2|\*)" word)
+                      text (-> (or glued word) (str/replace #"^\d+\.+" ""))
+                      move? (not (or (re-matches #"\d*" text) (re-matches #"[!?]+" text)))
+                      moves (if move? (conj moves text) moves)]
+                  (if result
+                    {:tags tags :moves moves}
+                    (recur (max end (inc i)) tags moves false)))))))))))
 
 (defn- start-position [tags]
   (if-let [fen (get tags "FEN")]
@@ -211,7 +215,7 @@
   {:type :bad-pgn :ply n} (n is 1-based; 0 for a bad FEN or no moves)."
   [s]
   (when-not (string? s) (throw (bad-pgn "PGN must be text" 0)))
-  (let [{:keys [tags moves]} (read-pgn s)]
+  (let [{:keys [tags moves]} (read-pgn (str/replace s #"^\uFEFF" ""))]
     (when (empty? moves) (throw (bad-pgn "No moves in PGN" 0)))
     (reduce (fn [game [ply text]]
               (or (some->> (parse-san (g/position game) text) (g/play game))

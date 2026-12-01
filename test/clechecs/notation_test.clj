@@ -98,3 +98,17 @@
           ms (/ (- (System/nanoTime) t0) 1e6)]
       (is (= (:moves game) (:moves back)))
       (is (< ms 1000) (str "parse took " ms " ms")))))
+
+(deftest pgn-tokenising
+  (testing "BOM"
+    (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "﻿[Event \"x\"]\n\n1. e4 e5 *")))))
+  (testing "0-0 castling"
+    (is (= "O-O" (peek (n/san-list (n/parse-pgn "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. 0-0 *"))))))
+  (testing "percent escape line"
+    (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "%escaped 1. d4\n1. e4 e5 *")))))
+  (testing "glued results"
+    (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "1. e4 e5*"))))
+    (is (= ["f3" "e5" "g4" "Qh4#"]
+           (n/san-list (n/parse-pgn "1. f3 e5 2. g4 Qh4#0-1 3. a3")))))
+  (testing "stand-alone annotations"
+    (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "1. e4 ! e5 ?! *"))))))
