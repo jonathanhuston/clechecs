@@ -53,3 +53,9 @@
   (let [f (java.io.File/createTempFile "prefs" ".edn")]
     (spit f "{:touch-move? 1}") (is (false? (:touch-move? (prefs/load-prefs f))))
     (spit f "{:touch-move? true}") (is (true? (:touch-move? (prefs/load-prefs f))))))
+
+(deftest new-settings-together
+  (let [f (java.io.File/createTempFile "prefs" ".edn")
+        m (assoc prefs/defaults :mode :computer-vs-computer :highlights? false :touch-move? true)]
+    (prefs/save-prefs! f m)
+    (is (= m (prefs/load-prefs f)))))

@@ -535,12 +535,15 @@
     (testing "an empty square or a bad value is not touched"
       (is (= [tm []] (l/step tm {:type :piece-touched :sq 28})))
       (is (= [tm []] (l/step tm {:type :piece-touched :sq nil}))))
-    (testing "a move to a target from the touched square, with a hint search out, still releases the lock"
+    ;; amended in the final fix wave (item 3): the touch itself now cancels the
+    ;; hint search, so the move no longer has one to cancel
+    (testing "a move to a target from the touched square, after a hint search was out, still releases the lock"
       (let [[h] (run tm {:type :hint})
-            [th] (run h {:type :piece-touched :sq 12})
+            [th tfx] (run h {:type :piece-touched :sq 12})
             [m fx] (run th e2e4)]
         (is (= 12 (:touched th)))
-        (is (= [:cancel-search :lock-selection :animate] (take 3 (map first fx))))
+        (is (= [:cancel-search :lock-selection] (map first tfx)))
+        (is (= [:lock-selection :animate] (take 2 (map first fx))))
         (is (nil? (:touched m)))))
     (testing "resync puts the lock back after the position"
       (let [[r fx] (l/resync t)
@@ -549,3 +552,61 @@
         (is (= [[:lock-selection 12]] (fx-of fx :lock-selection)))
         (is (< (.indexOf kinds :show-position) (.indexOf kinds :lock-selection))))
       (is (empty? (fx-of (second (l/resync tm)) :lock-selection))))))
+
+(deftest hint-while-touched
+  (let [[tm] (run hvh {:type :set-touch-move :on? true})
+        [t fx] (run tm {:type :piece-touched :sq 12})]
+    (testing "the plain case is still exactly the lock"
+      (is (= [[:lock-selection 12]] fx)))
+    (testing "no Hint while a piece is touched"
+      (is (= [t []] (l/step t {:type :hint})))
+      (is (false? (:hint (l/menu-state t)))))
+    (testing "available again after the move"
+      (let [[m] (run t e2e4 {:type :animation-done})]
+        (is (nil? (:touched m))) (is (true? (:hint (l/menu-state m))))
+        (is (seq (fx-of (second (run m {:type :hint})) :hint-search))))))
+  (testing "touching during a hint search cancels it; a late result is dropped"
+    (let [[tm] (run hvh {:type :set-touch-move :on? true})
+          [h hfx] (run tm {:type :hint})
+          [_ {:keys [search-id]}] (first (fx-of hfx :hint-search))
+          [t fx] (run h {:type :piece-touched :sq 12})]
+      (is (= [[:cancel-search] [:lock-selection 12]] fx))
+      (is (not (:hinting? t))) (is (= (inc search-id) (:search-id t)))
+      (is (= [t []] (l/step t {:type :hint-result :search-id search-id :move {:from 6 :to 21}})))))
+  (testing "touching with a hint shown clears it"
+    (let [[tm] (run hvh {:type :set-touch-move :on? true})
+          [h hfx] (run tm {:type :hint})
+          [_ {:keys [search-id]}] (first (fx-of hfx :hint-search))
+          [shown] (run h {:type :hint-result :search-id search-id :move {:from 6 :to 21}})
+          [t fx] (run shown {:type :piece-touched :sq 12})]
+      (is (= [6 21] (:hint shown)))
+      (is (nil? (:hint t))) (is (= 12 (:touched t)))
+      (is (= [[:lock-selection 12] [:highlights blank]] fx)))))
+
+(deftest features-together
+  (testing "in Computer vs. Computer touching does nothing and the toggle only saves"
+    (let [[cvc] (run s0 {:type :new-game :mode :computer-vs-computer})
+          [tm fx] (run cvc {:type :set-touch-move :on? true})]
+      (is (= [[:save-prefs (:prefs tm)]] fx))
+      (is (= [tm []] (l/step tm {:type :piece-touched :sq 12})))))
+  (let [[t] (run hvh {:type :set-touch-move :on? true} {:type :piece-touched :sq 12})]
+    (testing "Show Highlights either way keeps the touched piece and says nothing of the lock"
+      (let [[off fx] (run t {:type :set-highlights :on? false})
+            [on fx2] (run off {:type :set-highlights :on? true})]
+        (is (= 12 (:touched off))) (is (empty? (fx-of fx :lock-selection)))
+        (is (= 12 (:touched on))) (is (empty? (fx-of fx2 :lock-selection)))))
+    (testing "resync with a touched piece and highlights off"
+      (let [[off] (run t {:type :set-highlights :on? false})
+            [_ fx] (l/resync off)
+            kinds (mapv first fx)]
+        (is (some #{[:show-targets false]} fx))
+        (is (some #{[:lock-selection 12]} fx))
+        (is (< (.indexOf kinds :show-position) (.indexOf kinds :lock-selection))))))
+  (testing "switching Touch-Move off with the promotion chooser open keeps the choice"
+    (let [promo (assoc hvh :game (g/new-game {:players {:white :human :black :human}
+                                              :start (p/parse-fen "4k3/P7/8/8/8/8/8/4K3 w - - 0 1")}))
+          [asking] (run promo {:type :set-touch-move :on? true} {:type :piece-touched :sq 48}
+                        {:type :board-move :from 48 :to 56})
+          [off] (run asking {:type :set-touch-move :on? false})]
+      (is (= {:from 48 :to 56} (:pending-promotion asking)))
+      (is (= {:from 48 :to 56} (:pending-promotion off))) (is (nil? (:touched off))))))

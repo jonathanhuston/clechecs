@@ -17,7 +17,8 @@
   player takes hold of (:piece-touched), if it has a legal move, becomes
   :touched: it is the only piece that may move, and the board keeps it in hand
   ([:lock-selection sq]) until it moves or the position is replaced
-  ([:lock-selection nil])."
+  ([:lock-selection nil]). While a piece is touched Hint is unavailable; the
+  touch cancels a hint search and clears a shown hint."
   (:require [clojure.string :as str]
             [clechecs.engine :as engine]
             [clechecs.engine.levels :as levels]
@@ -242,7 +243,8 @@
     [s []]))
 
 (defn- hint-allowed? [s]
-  (not (or (not (highlights-on? s)) (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))))
+  (not (or (not (highlights-on? s)) (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s)
+           (:touched s))))
 
 (defmethod handle :hint [s _]
   (if-not (hint-allowed? s)
@@ -293,7 +295,12 @@
 
 (defmethod handle :piece-touched [s {:keys [sq]}]
   (if (and (touch-move-on? s) (nil? (:touched s)) (seq (targets s sq)))
-    [(assoc s :touched sq) [[:lock-selection sq]]]
+    ;; no Hint while a piece is touched: a hint search out is cancelled and a
+    ;; shown hint cleared (with-highlights then reports the cleared hint)
+    (let [[unhinted fx] (if (:hinting? s)
+                          [(-> s (update :search-id inc) (assoc :hinting? false)) [[:cancel-search]]]
+                          [s []])]
+      [(assoc unhinted :touched sq :hint nil) (conj fx [:lock-selection sq])])
     [s []]))
 
 (defmethod handle :flip [s _]
