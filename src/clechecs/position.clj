@@ -60,15 +60,18 @@
   (when (re-matches #"\d{1,9}" s) (parse-long s)))
 
 (defn parse-fen
-  "Position for a well-formed FEN string, else nil."
+  "Position for a well-formed FEN string, else nil. The halfmove and fullmove
+  numbers may be left off (they default to 0 and 1); the castling letters may
+  come in any order."
   [s]
   (when (string? s)
     (let [fields (str/split s #" ")]
-      (when (= 6 (count fields))
-        (let [[placement turn castling ep half full] fields
+      (when (<= 4 (count fields) 6)
+        (let [[placement turn castling ep half full] (into fields (drop (- (count fields) 4) ["0" "1"]))
               ranks (str/split placement #"/" -1)
               parsed (when (= 8 (count ranks)) (mapv parse-rank ranks))
-              castle-set (when (re-matches #"-|K?Q?k?q?" castling)
+              castle-set (when (or (= "-" castling)
+                                   (and (re-matches #"[KQkq]{1,4}" castling) (apply distinct? castling)))
                            (if (= "-" castling) #{} (into #{} (map (comp keyword str)) castling)))
               ep-sq (cond (= "-" ep) ::none
                           (re-matches #"[a-h][36]" ep) (sq ep))

@@ -106,7 +106,7 @@
   (memoize
    (fn [piece]
      (let [^BufferedImage src (cutout/piece-image piece)
-           [[x0 y0] & more] (cutout/outline src)
+           [[x0 y0] & more] (cutout/piece-outline piece)
            path (doto (Path2D$Double.) (.moveTo (double x0) (double y0)))
            out (BufferedImage. (.getWidth src) (.getHeight src) BufferedImage/TYPE_INT_ARGB)
            gr (.createGraphics out)]
@@ -406,7 +406,9 @@
                               (after-ms! (- min-think-ms waited)
                                          (fn []
                                            (search-done! app search-id)
-                                           (dispatch! {:type :engine-move :search-id search-id :move move}))))))))]
+                                           (dispatch! (if move
+                                                        {:type :engine-move :search-id search-id :move move}
+                                                        {:type :engine-failed :search-id search-id})))))))))]
     (reset! (:search app) {:id search-id :cancel cancel})))
 
 (defn- hint! [app {:keys [search-id pos history]}]
@@ -415,7 +417,9 @@
                                     (fn [r]
                                       (later! (fn []
                                                 (search-done! app search-id)
-                                                (dispatch! {:type :hint-result :search-id search-id :move (:move r)})))))]
+                                                (dispatch! (if (:move r)
+                                                             {:type :hint-result :search-id search-id :move (:move r)}
+                                                             {:type :engine-failed :search-id search-id}))))))]
     (reset! (:search app) {:id search-id :cancel cancel})))
 
 (defn- run-effect! [{:keys [board] :as app} [kind arg]]
@@ -549,10 +553,18 @@
     :else (try (Platform/startup f)
                (catch IllegalStateException _ (later! f)))))
 
+(defn- fit-window
+  "The saved window size, made no larger than the primary screen's visual
+  bounds and no smaller than the window's minimum 900 x 640."
+  [{:keys [width height]}]
+  (let [vb (.getVisualBounds (Screen/getPrimary))]
+    {:width (max 900 (min (long width) (long (.getWidth vb))))
+     :height (max 640 (min (long height) (long (.getHeight vb))))}))
+
 (defn- build! [saved prefs-file exit-on-close?]
   (Platform/setImplicitExit (boolean exit-on-close?))
   (let [os (.getOutputScaleX (Screen/getPrimary))
-        state (atom {:logic (logic/init saved) :window (:window saved) :output-scale os})
+        state (atom {:logic (logic/init saved) :window (fit-window (:window saved)) :output-scale os})
         stage (atom nil)
         board (board3d/create
                {:on-move (fn [from to] (dispatch! {:type :board-move :from from :to to}))

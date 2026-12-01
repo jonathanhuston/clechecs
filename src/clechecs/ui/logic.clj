@@ -22,6 +22,7 @@
 
 (def ^:private bad-fen "That isn't a valid chess position.")
 (def ^:private bad-pgn "Couldn't read that PGN file.")
+(def ^:private engine-failed "The computer couldn't find a move. You can undo or start a new game.")
 
 (defn init
   "A new game in the saved mode and level."
@@ -195,6 +196,11 @@
       (or (play-move sf move) sf))
     [s []]))
 
+(defmethod handle :engine-failed [s {:keys [search-id]}]
+  (if (and (or (:thinking? s) (:hinting? s)) (= search-id (:search-id s)))
+    [(assoc s :thinking? false :hinting? false) [[:alert engine-failed]]]
+    [s []]))
+
 (defn- hint-allowed? [s]
   (not (or (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))))
 
@@ -312,13 +318,38 @@
      :hint (hint-allowed? s)
      :level (boolean (some #{:computer} (vals (:players game))))}))
 
+(def ^:private san-cache
+  "The SAN of the last game the move list was drawn for:
+  {:start position :moves [move …] :sans [text …]}."
+  (atom nil))
+
+(defn- sans-of
+  "The SAN of every move of game, as n/san-list, but reusing the moves already
+  written for an earlier state of the same game: an unchanged game costs
+  nothing, one more move costs one move's work, an undo nothing."
+  [game]
+  (let [{:keys [start moves sans]} @san-cache
+        ms (:moves game)
+        n (count moves)
+        k (count ms)]
+    (if (and (= start (first (:positions game)))
+             (if (<= n k) (= moves (subvec ms 0 n)) (= ms (subvec moves 0 k))))
+      (if (<= n k)
+        (let [sans (into sans (map n/san (subvec (:positions game) n k) (subvec ms n)))]
+          (reset! san-cache {:start start :moves ms :sans sans})
+          sans)
+        (subvec sans 0 k))
+      (let [sans (mapv n/san (:positions game) ms)]
+        (reset! san-cache {:start (first (:positions game)) :moves ms :sans sans})
+        sans))))
+
 (defn move-rows
   "The move list as rows [\"n.\" white black], black \"\" until played; a game
   begun with Black to move shows \"…\" in White's first cell."
   [s]
   (let [game (:game s)
         start (or (first (g/history game)) (g/position game))
-        sans (n/san-list game)
+        sans (sans-of game)
         sans (if (and (seq sans) (= :black (:turn start))) (into ["…"] sans) sans)]
     (vec (map-indexed (fn [i [w b]] [(str (+ (:fullmove start) i) ".") w (or b "")])
                       (partition-all 2 sans)))))

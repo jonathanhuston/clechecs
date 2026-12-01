@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clechecs.ui.logic :as l]
             [clechecs.game :as g]
+            [clechecs.notation :as n]
             [clechecs.position :as p]
             [clechecs.prefs :as prefs]))
 
@@ -316,3 +317,33 @@
     (is (empty? (fx-of fx :alert)))
     (let [[s2 fx2] (run s {:type :board-move :from (p/sq "d5") :to (p/sq "e6")})]
       (is (= [[:snap-back]] fx2)) (is (empty? (:moves (:game s2)))))))
+
+(deftest engine-failures
+  ;; final review B3
+  (let [alert [[:alert "The computer couldn't find a move. You can undo or start a new game."]]
+        [s] (run s0 e2e4 {:type :animation-done})
+        id (:search-id s)]
+    (is (:thinking? s))
+    (let [[s2 fx] (run s {:type :engine-failed :search-id id})]
+      (is (not (:thinking? s2))) (is (= alert fx)))
+    (let [[s2 fx] (run s {:type :engine-failed :search-id (dec id)})]
+      (is (= s s2)) (is (empty? fx)))
+    (let [[h] (run hvh {:type :hint})
+          [h2 fx] (run h {:type :engine-failed :search-id (:search-id h)})]
+      (is (:hinting? h))
+      (is (not (:hinting? h2))) (is (= alert fx)))))
+
+(deftest move-rows-are-cached
+  ;; final review B7
+  (let [[s] (moves hvh "e2e4" "e7e5" "g1f3" "b8c6")
+        calls (atom 0)
+        san n/san]
+    (with-redefs [n/san (fn [& args] (swap! calls inc) (apply san args))]
+      (let [rows (l/move-rows s)]
+        (reset! calls 0)
+        (is (= rows (l/move-rows s)))
+        (is (= 0 @calls))
+        (let [[s2] (moves s "f1b5")]
+          (reset! calls 0)
+          (is (= [["1." "e4" "e5"] ["2." "Nf3" "Nc6"] ["3." "Bb5" ""]] (l/move-rows s2)))
+          (is (= 1 @calls)))))))

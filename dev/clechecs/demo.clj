@@ -16,7 +16,7 @@
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
   does not include them): app, app-promotion, app-mate, app-black,
-  app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-quit
+  app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-huge-prefs, app-quit
   (which runs a first app in a child JVM, app-quit-child). They snapshot the whole
   window to <out-dir>/<scenario>[-<moment>].png."
   (:require [clechecs.game :as game]
@@ -574,6 +574,15 @@
                          "| prefs file:" (file-text prefs-file))))
     :steps [(fn [ctx] (log! ctx "second run: level" (:level (:game (logic-state ctx)))
                             "| title" (pr-str (.getTitle (stage-of ctx)))))]}
+
+   "app-huge-prefs"
+   {:before (fn [prefs-file] (spit prefs-file (pr-str {:window {:width 9000 :height 9000}})))
+    :steps [[:wait 300]
+            (fn [ctx]
+              (let [st (stage-of ctx)
+                    vb (.getVisualBounds (javafx.stage.Screen/getPrimary))]
+                (log! ctx "prefs asked for 9000 x 9000 | stage" (Math/round (.getWidth st)) "x" (Math/round (.getHeight st))
+                      "| screen visual bounds" (Math/round (.getWidth vb)) "x" (Math/round (.getHeight vb)))))]}
 
    "app-quit-child"
    {:steps [(dispatching {:type :set-level :level :strong})

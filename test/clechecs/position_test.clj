@@ -1,5 +1,6 @@
 (ns clechecs.position-test
   (:require [clojure.test :refer [deftest is]]
+            [clojure.string :as str]
             [clechecs.position :as p]))
 
 (deftest squares
@@ -36,3 +37,20 @@
   (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e4 0 1")))
   (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - x 1")))
   (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 one"))))
+(deftest fen-without-move-counters
+  ;; final review B9
+  (let [six (p/parse-fen "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")]
+    (is (= six (p/parse-fen "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3")))
+    (is (= six (p/parse-fen "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0")))
+    (is (= 7 (:halfmove (p/parse-fen "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 7"))))
+    (is (= 1 (:fullmove (p/parse-fen "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 7")))))
+  (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq")))
+  (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 9"))))
+(deftest fen-castling-in-any-order
+  (let [f "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"]
+    (doseq [c ["kqKQ" "qkQK" "QKqk"]]
+      (is (= #{:K :Q :k :q} (:castling (p/parse-fen (str/replace f "KQkq" c)))) c))
+    (is (= f (p/fen (p/parse-fen (str/replace f "KQkq" "qkQK")))))
+    (is (= #{:K :q} (:castling (p/parse-fen (str/replace f "KQkq" "qK")))))
+    (doseq [c ["KK" "KQkqK" "KX" "Kq-" ""]]
+      (is (nil? (p/parse-fen (str/replace f "KQkq" c))) c))))
