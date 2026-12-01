@@ -347,3 +347,31 @@
           (reset! calls 0)
           (is (= [["1." "e4" "e5"] ["2." "Nf3" "Nc6"] ["3." "Bb5" ""]] (l/move-rows s2)))
           (is (= 1 @calls)))))))
+
+(deftest computer-vs-computer
+  (let [[s fx] (run s0 {:type :new-game :mode :computer-vs-computer})
+        [_ {:keys [search-id]}] (first (fx-of fx :think))]
+    (is (not (:flipped? s))) (is (:thinking? s)) (is (= 1 (count (fx-of fx :think))))
+    (is (= #{} (l/input-sides s)))
+    (is (= "White's turn  –  Novice" (l/title s)))
+    (is (not-any? (l/menu-state s) [:undo :redo :hint])) (is (:level (l/menu-state s)))
+    (testing "it keeps going by itself"
+      (let [[s1 fx1] (run s {:type :engine-move :search-id search-id :move {:from 12 :to 28}})
+            [s2 fx2] (run s1 {:type :animation-done})]
+        (is (= 1 (count (fx-of fx1 :animate)))) (is (empty? (fx-of fx1 :think)))
+        (is (= 1 (count (fx-of fx2 :think)))) (is (:thinking? s2))
+        (testing "undo, redo, hint and the board do nothing"
+          (doseq [e [{:type :undo} {:type :redo} {:type :hint}]]
+            (is (= [s2 []] (l/step s2 e))))
+          (is (= [s2 [[:snap-back]]] (l/step s2 {:type :board-move :from 52 :to 36}))))
+        (testing "another New Game stops it"
+          (let [[s3 fx3] (run s2 {:type :new-game :mode :human-vs-human})
+                [_ {id2 :search-id}] (first (fx-of fx2 :think))]
+            (is (= 1 (count (fx-of fx3 :cancel-search)))) (is (not (:thinking? s3)))
+            (is (= [s3 []] (l/step s3 {:type :engine-move :search-id id2 :move {:from 52 :to 36}})))))))
+    (testing "it stops at the end of the game"
+      (let [mate (assoc s :thinking? false
+                        :game (reduce #(g/play %1 (p/parse-uci %2)) (:game s) ["f2f3" "e7e5" "g2g4" "d8h4"]))
+            [s' fx'] (run (assoc mate :animating? true) {:type :animation-done})]
+        (is (empty? (fx-of fx' :think))) (is (= [[:topple #{:white}]] (fx-of fx' :topple)))
+        (is (not (:thinking? s')))))))

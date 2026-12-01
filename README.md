@@ -1,6 +1,6 @@
 # Cléchecs
 
-Cléchecs is a chess program for the Mac with a 3D board, where the pieces are hand-drawn drawings that stand on the squares like cardboard cutouts. Play the computer at one of five strengths (Terrible, Novice, Decent, Strong, Fierce), or another person at the same machine.
+Cléchecs is a chess program for the Mac with a 3D board, where the pieces are hand-drawn drawings that stand on the squares like cardboard cutouts. Play the computer at one of five strengths (Terrible, Novice, Decent, Strong, Fierce), watch the computer play itself, or play another person at the same machine.
 
 Pieces designed by Ella Huston. © 2026 Jonathan Huston.
 

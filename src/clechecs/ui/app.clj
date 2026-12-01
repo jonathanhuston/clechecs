@@ -263,6 +263,7 @@
        :items [(item "White vs. Computer" "Shortcut+Shift+W" (dispatching {:type :new-game :mode :white-vs-computer}))
                (item "Computer vs. Black" "Shortcut+Shift+B" (dispatching {:type :new-game :mode :computer-vs-black}))
                (item "Human vs. Human" "Shortcut+Shift+H" (dispatching {:type :new-game :mode :human-vs-human}))
+               (item "Computer vs. Computer" "Shortcut+Shift+M" (dispatching {:type :new-game :mode :computer-vs-computer}))
                separator
                (item "Undo" "Shortcut+Z" (dispatching {:type :undo}) (not undo))
                (item "Redo" "Shortcut+Shift+Z" (dispatching {:type :redo}) (not redo))

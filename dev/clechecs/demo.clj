@@ -15,7 +15,7 @@
 
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
-  does not include them): app, app-promotion, app-mate, app-black,
+  does not include them): app, app-promotion, app-mate, app-black, app-cvc,
   app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-huge-prefs, app-quit
   (which runs a first app in a child JVM, app-quit-child). They snapshot the whole
   window to <out-dir>/<scenario>[-<moment>].png."
@@ -632,6 +632,18 @@
                         log-title-and-moves
                         (fn [ctx] (log! ctx "flipped:" (:flipped? (logic-state ctx))
                                         "| input:" (pr-str (:input @(:state (:c ctx))))))]}
+
+   "app-cvc" {:steps [(dispatching {:type :set-level :level :terrible})
+                      (dispatching {:type :new-game :mode :computer-vs-computer})
+                      [:until "six plies" #(<= 6 (moves-played %)) 30000]
+                      (fn [ctx] (log! ctx "plies played:" (moves-played ctx)
+                                      "| title:" (pr-str (.getTitle (stage-of ctx)))))
+                      [:snap nil]
+                      (dispatching {:type :new-game :mode :human-vs-human})
+                      (fn [ctx] (log! ctx "after New Game, plies:" (moves-played ctx)))
+                      [:wait 2000]
+                      (fn [ctx] (log! ctx "2 s later: plies:" (moves-played ctx)
+                                      "| live clechecs-search threads:" (search-threads)))]}
 
    "app-undo-while-thinking"
    {:steps [(dispatching {:type :set-level :level :fierce})

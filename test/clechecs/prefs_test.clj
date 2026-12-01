@@ -32,3 +32,8 @@
 (deftest default-location
   (is (= (io/file (System/getProperty "user.home") "Library" "Application Support" "Clechecs" "prefs.edn")
          (prefs/default-file))))
+
+(deftest computer-vs-computer-mode-is-saved
+  (let [f (java.io.File/createTempFile "prefs" ".edn")]
+    (prefs/save-prefs! f (assoc prefs/defaults :mode :computer-vs-computer))
+    (is (= :computer-vs-computer (:mode (prefs/load-prefs f))))))

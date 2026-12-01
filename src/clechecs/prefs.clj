@@ -6,7 +6,7 @@
 
 (def defaults {:level :novice :mode :white-vs-computer :window {:width 1180 :height 860}})
 
-(def ^:private modes #{:white-vs-computer :computer-vs-black :human-vs-human})
+(def ^:private modes #{:white-vs-computer :computer-vs-black :human-vs-human :computer-vs-computer})
 
 (defn default-file
   "~/Library/Application Support/Clechecs/prefs.edn"

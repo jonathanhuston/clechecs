@@ -18,7 +18,8 @@
 (def ^:private mode-players
   {:white-vs-computer {:white :human :black :computer}
    :computer-vs-black {:white :computer :black :human}
-   :human-vs-human {:white :human :black :human}})
+   :human-vs-human {:white :human :black :human}
+   :computer-vs-computer {:white :computer :black :computer}})
 
 (def ^:private bad-fen "That isn't a valid chess position.")
 (def ^:private bad-pgn "Couldn't read that PGN file.")
@@ -217,9 +218,14 @@
     [(assoc s :hinting? false :hint (when move [(:from move) (:to move)])) []]
     [s []]))
 
-(defn- rewind [s f]
+(defn- computers-only? [s]
+  (every? #{:computer} (vals (get-in s [:game :players]))))
+
+(defn- rewind
+  "Undo or redo with f; nothing happens while the computers play each other."
+  [s f]
   (let [game' (f (:game s))]
-    (if (= game' (:game s))
+    (if (or (computers-only? s) (= game' (:game s)))
       [s []]
       (show-game [s []] game'))))
 
@@ -313,8 +319,8 @@
   "Which commands can do something now: {:undo :redo :hint :level} booleans."
   [s]
   (let [game (:game s)]
-    {:undo (boolean (seq (:moves game)))
-     :redo (boolean (seq (:redo game)))
+    {:undo (and (not (computers-only? s)) (boolean (seq (:moves game))))
+     :redo (and (not (computers-only? s)) (boolean (seq (:redo game))))
      :hint (hint-allowed? s)
      :level (boolean (some #{:computer} (vals (:players game))))}))
 
