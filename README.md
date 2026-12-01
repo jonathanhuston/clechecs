@@ -1,6 +1,6 @@
 # Cléchecs
 
-Cléchecs is a chess program for the Mac with a 3D board, where the pieces are hand-drawn drawings that stand on the squares like cardboard cutouts. Play the computer at one of three strengths, or another person at the same machine.
+Cléchecs is a chess program for the Mac with a 3D board, where the pieces are hand-drawn drawings that stand on the squares like cardboard cutouts. Play the computer at one of five strengths (Terrible, Novice, Decent, Strong, Fierce), or another person at the same machine.
 
 Pieces designed by Ella Huston. © 2026 Jonathan Huston.
 
@@ -37,11 +37,11 @@ The scenario names are listed at the top of `dev/clechecs/demo.clj`.
 
 This makes `target/dist/Cléchecs.app`, about 91 MB with a trimmed Java runtime inside (146 MB with jpackage's default full runtime). `clean`, `uber` and `icon` can be run on their own. The icon is drawn by `package/make-icon.clj`.
 
-The app is unsigned. On another Mac, open it the first time with right-click, then Open.
+The app is unsigned. On another Mac the first launch is blocked: allow it in System Settings → Privacy & Security → Open Anyway (on macOS 14 and earlier, right-click → Open also works).
 
 ## Source
 
-- `src/clechecs/engine/`: move generation, search, evaluation, opening book, the three levels
+- `src/clechecs/engine/`: move generation, search, evaluation, opening book, the five levels
 - `src/clechecs/engine.clj`, `position.clj`, `game.clj`, `notation.clj`: the public engine interface, positions, game state and move lists
 - `src/clechecs/prefs.clj`: saved settings
 - `src/clechecs/ui/`: the cljfx window (`app.clj`), the 3D board (`board3d.clj`), the cutout meshes (`cutout.clj`)
@@ -51,4 +51,4 @@ The app is unsigned. On another Mac, open it the first time with right-click, th
 
 ## Two JVM flags
 
-Any JVM showing the board needs `--enable-native-access=ALL-UNNAMED` (JavaFX loads native libraries) and `-Dprism.order=es2` (JavaFX 27's default Metal pipeline paints far pieces over near ones). The run alias and the app bundle already pass both.
+Any JVM showing the board needs `--enable-native-access=ALL-UNNAMED` (JavaFX loads native libraries) and `-Dprism.order=es2` (JavaFX 27's default Metal pipeline paints far pieces over near ones). The run alias and the app bundle already pass both, and `clechecs.main` also chooses ES2 itself before JavaFX loads when the flag is missing.

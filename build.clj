@@ -38,9 +38,14 @@
 (defn uber [_]
   (in-repo-root!)
   (let [basis (basis)]
-    (b/copy-dir {:src-dirs ["src" "resources"] :target-dir class-dir})
+    (b/delete {:path class-dir})
+    ;; tools.build's own ignores (editor backups) plus every dot-file (.DS_Store and the like)
+    (b/copy-dir {:src-dirs ["src" "resources"] :target-dir class-dir
+                 :ignores [".*~$" "^#.*#$" "^\\..*"]})
+    ;; clechecs.main loads the window dynamically (after choosing the rendering
+    ;; pipeline), so the UI is named here to be compiled ahead of time too
     (b/compile-clj {:basis basis
-                    :ns-compile ['clechecs.main]
+                    :ns-compile ['clechecs.main 'clechecs.ui.app]
                     :class-dir class-dir
                     :java-opts ["-Dcljfx.skip-javafx-initialization=true"
                                 "--enable-native-access=ALL-UNNAMED"]})
@@ -82,6 +87,7 @@
     "--input" input-dir
     "--main-jar" "clechecs.jar"
     "--main-class" "clechecs.main"
+    "--mac-app-category" "board-games"
     "--java-options" "--enable-native-access=ALL-UNNAMED"
     "--java-options" "-Dprism.order=es2"
     "--resource-dir" "package/resources"
