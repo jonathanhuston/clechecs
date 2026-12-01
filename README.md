@@ -35,7 +35,7 @@ The scenario names are listed at the top of `dev/clechecs/demo.clj`.
 
     clojure -Srepro -T:build package
 
-This makes `target/dist/Cléchecs.app`, about 91 MB, with its own trimmed Java runtime inside. `clean`, `uber` and `icon` can be run on their own. The icon is drawn by `package/make-icon.clj`.
+This makes `target/dist/Cléchecs.app`, about 91 MB with a trimmed Java runtime inside (146 MB with jpackage's default full runtime). `clean`, `uber` and `icon` can be run on their own. The icon is drawn by `package/make-icon.clj`.
 
 The app is unsigned. On another Mac, open it the first time with right-click, then Open.
 

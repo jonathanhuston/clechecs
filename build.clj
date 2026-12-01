@@ -13,17 +13,30 @@
 (def input-dir "target/jp-input")
 (def dist-dir "target/dist")
 (def icon-file "package/Clechecs.icns")
-;; What `jdeps --ignore-missing-deps --print-module-deps --multi-release 27 target/clechecs.jar`
-;; reports for the uberjar; jpackage's default runtime (the whole JDK) is 129 MB, this one 91 MB total app.
+;; Trimmed runtime (jpackage's default, the whole JDK, makes a 146 MB app; this one 91 MB).
+;; Derived with `jdeps --ignore-missing-deps --print-module-deps --multi-release 27 target/clechecs.jar`;
+;; jlink adds the transitive requirements (java.datatransfer, java.xml, java.prefs,
+;; java.logging, java.transaction.xa). Verified by running every demo scenario (all, app-*) and
+;; the PGN, prefs and clipboard paths on the full JDK with --limit-modules set to the bundle's
+;; `release` MODULES list, plus launching the bundle. jdeps cannot see classes loaded by name, so
+;; re-derive and re-verify this list whenever dependencies or imports change.
 (def modules "java.base,java.desktop,java.sql,jdk.jfr,jdk.unsupported")
 
 ;; The project's own deps only: no user-level deps.edn, no aliases.
 (defn- basis [] (b/create-basis {:project "deps.edn" :user nil}))
 
+(defn- in-repo-root! []
+  (when-not (and (.exists (io/file "build.clj")) (.exists (io/file "deps.edn")))
+    (binding [*out* *err*]
+      (println "Run this from the repository root (the folder holding build.clj and deps.edn)."))
+    (System/exit 2)))
+
 (defn clean [_]
+  (in-repo-root!)
   (b/delete {:path "target"}))
 
 (defn uber [_]
+  (in-repo-root!)
   (let [basis (basis)]
     (b/copy-dir {:src-dirs ["src" "resources"] :target-dir class-dir})
     (b/compile-clj {:basis basis
@@ -35,6 +48,7 @@
     (println "built" jar-file)))
 
 (defn icon [_]
+  (in-repo-root!)
   (let [p (-> (ProcessBuilder. ["clojure" "-Srepro" "-M" "package/make-icon.clj"])
               (.inheritIO) (.start))]
     (when-not (zero? (.waitFor p))
@@ -49,6 +63,8 @@
       (binding [*out* *err*] (println "jpackage failed with exit code" code))
       (System/exit code))))
 
+;; package/resources/Info.plist is jpackage's own app plist template with the
+;; NSMicrophoneUsageDescription entry removed (a chess app never records); all other keys are unchanged.
 (defn package [_]
   (clean nil)
   (uber nil)
@@ -57,17 +73,18 @@
   (b/copy-file {:src jar-file :target (str input-dir "/clechecs.jar")})
   (b/delete {:path (str dist-dir "/" app-name ".app")})
   (run-jpackage!
-   (cond-> ["jpackage" "--type" "app-image"
-            "--name" app-name
-            "--app-version" version
-            "--mac-package-identifier" bundle-id
-            "--copyright" "© 2026 Jonathan Huston"
-            "--icon" icon-file
-            "--input" input-dir
-            "--main-jar" "clechecs.jar"
-            "--main-class" "clechecs.main"
-            "--java-options" "--enable-native-access=ALL-UNNAMED"
-            "--java-options" "-Dprism.order=es2"
-            "--dest" dist-dir]
-     true (into ["--add-modules" modules])))
+   ["jpackage" "--type" "app-image"
+    "--name" app-name
+    "--app-version" version
+    "--mac-package-identifier" bundle-id
+    "--copyright" "© 2026 Jonathan Huston"
+    "--icon" icon-file
+    "--input" input-dir
+    "--main-jar" "clechecs.jar"
+    "--main-class" "clechecs.main"
+    "--java-options" "--enable-native-access=ALL-UNNAMED"
+    "--java-options" "-Dprism.order=es2"
+    "--resource-dir" "package/resources"
+    "--add-modules" modules
+    "--dest" dist-dir])
   (println "built" (str dist-dir "/" app-name ".app")))
