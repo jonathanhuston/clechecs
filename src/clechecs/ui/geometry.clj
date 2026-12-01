@@ -181,23 +181,29 @@
           (recur (inc i) i (if crosses (not inside) inside)))))))
 
 (defn slab-hit
-  "The ray parameter t (>= 0) at which the ray {:origin :dir} meets the front face
-  of a standing slab, or nil if it misses. The slab's base is centred on board
-  point `at` [x z], turned by `yaw` degrees like the pieces; `outline` is its
-  shape [[x y] ...] in its own plane (x across, y up negative, base at y = 0),
-  and its front face lies at z = `front` in its own frame."
-  [{:keys [origin dir]} {:keys [at yaw outline front]}]
+  "The ray parameter t (>= 0) at which the ray {:origin :dir} first meets a standing
+  slab, or nil if it misses. The slab's base is centred on board point `at` [x z],
+  turned by `yaw` degrees like the pieces; `outline` is its shape [[x y] ...] in its
+  own plane (x across, y up negative, base at y = 0), and it is `thickness` deep,
+  its faces at z = -thickness/2 and +thickness/2 in its own frame. Both faces are
+  tested, so a ray that only crosses the rim (entering over the front face's edge
+  and leaving through the back face) still hits; the nearer hit is returned."
+  [{:keys [origin dir]} {:keys [at yaw outline thickness]}]
   (let [a (Math/toRadians (double yaw)) c (Math/cos a) s (Math/sin a)
         [ax az] at
         ;; into the slab's frame: undo the translation, then the yaw turn
         local (fn [[x y z]] (let [x (double x) z (double z)] [(- (* c x) (* s z)) (double y) (+ (* s x) (* c z))]))
         [ox oy oz] (local (v- origin [ax 0.0 az]))
-        [dx dy dz] (local dir)]
-    (when-not (zero? (double dz))
-      (let [t (/ (- (double front) (double oz)) (double dz))]
-        (when (and (>= t 0.0)
-                   (point-in-polygon? outline (+ (double ox) (* t (double dx))) (+ (double oy) (* t (double dy)))))
-          t)))))
+        [dx dy dz] (local dir)
+        half (/ (double thickness) 2.0)
+        face-hit (fn [fz]
+                   (when-not (zero? (double dz))
+                     (let [t (/ (- (double fz) (double oz)) (double dz))]
+                       (when (and (>= t 0.0)
+                                  (point-in-polygon? outline (+ (double ox) (* t (double dx))) (+ (double oy) (* t (double dy)))))
+                         t))))
+        hits (keep face-hit [(- half) half])]
+    (when (seq hits) (reduce min hits))))
 
 ;; ---------------------------------------------------------------- motion
 

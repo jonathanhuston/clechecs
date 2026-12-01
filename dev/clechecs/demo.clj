@@ -10,7 +10,8 @@
   Static views: board, board-flipped, board-low, board-high, board-wide
   (1600 x 900), board-orbit (yaw 35).
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
-  drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off."
+  drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
+  second-press, held-then-input-off, position-mid-drag, topple-twice, superseded."
   (:require [clechecs.position :as position]
             [clechecs.ui.board3d :as board3d]
             [clechecs.ui.geometry :as geo]
@@ -19,7 +20,11 @@
   (:import (javafx.animation AnimationTimer)
            (javafx.application Platform)
            (javafx.beans.property DoubleProperty)
-           (javafx.scene Parent Scene)
+           (javafx.event Event)
+           (javafx.geometry Point2D)
+           (javafx.scene Node Parent Scene)
+           (javafx.scene.input MouseButton MouseEvent)
+           (javafx.scene.transform Rotate Translate)
            (javafx.scene.layout StackPane)
            (javafx.stage Stage)))
 
@@ -78,6 +83,35 @@
     (if to (animate ctx (assoc payload :from from :to to)) (board3d/snap-back! (:c ctx)))))
 
 (defn- reject [ctx _ _] (board3d/snap-back! (:c ctx)))
+
+;; ---------------------------------------------------------------- inspection
+;; Read-only looks at the component's state, for printing evidence.
+
+(defn- entry [c s] (get-in @(:state c) [:entries (sq s)]))
+(defn- height [c s] (some-> ^Translate (:pos (entry c s)) .getY))
+(defn- tip-angle [c s] (some-> ^Rotate (:tip (entry c s)) .getAngle))
+(defn- where [c s]
+  (when-let [^Translate p (:pos (entry c s))] (format "[%.3f %.3f %.3f]" (.getX p) (.getY p) (.getZ p))))
+
+(defn- off-the-board
+  "Squares whose piece is not resting on the board (lifted or floating)."
+  [c]
+  (vec (sort (keep (fn [[s e]] (when (not= 0.0 (.getY ^Translate (:pos e))) (sq-name s)))
+                   (:entries @(:state c))))))
+
+(defn- on-move-count [{:keys [log]}] (count (filter #(str/starts-with? % "on-move") @log)))
+
+(defn- mouse!
+  "Fire a mouse event of `type` with `button` at square s through the board's real
+  mouse handlers, while the primary button is (or is not) held down."
+  [{:keys [c]} type button s primary-down?]
+  (let [[x y] (at c s 0.0)
+        ^Point2D p (.localToScene ^Node (board3d/node c) (double x) (double y))
+        secondary? (= button MouseButton/SECONDARY)]
+    (Event/fireEvent (:subscene c)
+                     (MouseEvent. type (.getX p) (.getY p) (.getX p) (.getY p) button 1
+                                  false false false false (boolean primary-down?) false secondary?
+                                  false secondary? false nil))))
 
 ;; ---------------------------------------------------------------- scenarios
 
@@ -185,7 +219,102 @@
                         (press "e2")
                         (fn [{:keys [c]}] (let [[x y] (at c "e2" piece-dy)] (board3d/pointer-drag! c (+ x 100.0) y)))
                         (fn [{:keys [c] :as ctx}] (log! ctx "yaw after dragging 100 px:" (yaw c)))
-                        (release "e2") [:wait 50] [:snap "orbited"]]}})
+                        (release "e2") [:wait 50] [:snap "orbited"]]}
+
+   "second-press" {:targets {"e2" #{"e3" "e4"} "e4" #{"e5"}} :respond (accept {})
+                   :steps [(press "e2") (drag-to "e2" "e4")
+                           (fn [{:keys [c] :as ctx}]
+                             (let [[x y] (at c "a6" 0.0)] (board3d/pointer-press! c x y))
+                             (log! ctx "after a second pointer-press! on a6: pressed" (sq-name (:sq (:press @(:state c))))
+                                   "still dragging:" (boolean (:dragging? (:press @(:state c))))))
+                           (fn [ctx]
+                             (mouse! ctx MouseEvent/MOUSE_PRESSED MouseButton/SECONDARY "h6" true)
+                             (mouse! ctx MouseEvent/MOUSE_RELEASED MouseButton/SECONDARY "h6" true)
+                             (log! ctx "after a right-click on h6 through the mouse handlers: still dragging:"
+                                   (boolean (:dragging? (:press @(:state (:c ctx)))))
+                                   "on-move calls:" (on-move-count ctx)))
+                           [:snap "during"]
+                           (drop-on "e4") [:wait 500]
+                           (fn [{:keys [c] :as ctx}]
+                             (log! ctx "on-move calls:" (on-move-count ctx) "| e4 pawn height:" (height c "e4")
+                                   "| off the board:" (off-the-board c)))
+                           [:snap "after"]
+                           (fn [{:keys [c] :as ctx}]
+                             ;; with no press in progress, so only the button filter can stop it
+                             ;; (e4 has a target, so a primary click there would select it)
+                             (mouse! ctx MouseEvent/MOUSE_PRESSED MouseButton/SECONDARY "e4" false)
+                             (mouse! ctx MouseEvent/MOUSE_RELEASED MouseButton/SECONDARY "e4" false)
+                             (log! ctx "after a right-click on e4 with no drag: selected" (sq-name (:selected @(:state c))))
+                             (mouse! ctx MouseEvent/MOUSE_PRESSED MouseButton/PRIMARY "e4" false)
+                             (mouse! ctx MouseEvent/MOUSE_RELEASED MouseButton/PRIMARY "e4" false)
+                             (log! ctx "after a left-click on e4 through the same path: selected" (sq-name (:selected @(:state c)))))]}
+
+   "held-then-input-off" {:targets {"e2" #{"e3" "e4"}}
+                          :steps [(press "e2") (drag-to "e2" "e4") (drop-on "e4")
+                                  (fn [{:keys [c] :as ctx}]
+                                    (log! ctx "dropped at" (where c "e2"))
+                                    (board3d/set-input! c #{}))
+                                  [:wait 300]
+                                  (fn [{:keys [c] :as ctx}]
+                                    (log! ctx "300 ms after set-input! #{}, just before animate-move!:" (where c "e2")))
+                                  [:snap "waiting"]
+                                  (fn [ctx] (animate ctx {:from (sq "e2") :to (sq "e4")}))
+                                  [:wait 500]
+                                  (fn [{:keys [c] :as ctx}]
+                                    (log! ctx "after the move: e4 at" (where c "e4") "| off the board:" (off-the-board c)))
+                                  [:snap "after"]]}
+
+   "position-mid-drag" {:targets {"e2" #{"e3" "e4"}} :respond (accept {})
+                        :steps [(press "e2") (drag-to "e2" "e4") [:snap "dragging"]
+                                (fn [{:keys [c] :as ctx}]
+                                  (board3d/set-position! c (:board position/start))
+                                  (log! ctx "set-position! (start) during the drag"))
+                                (drop-on "e4")
+                                (fn [ctx] ((drag-to "e2" "e5") ctx))
+                                [:wait 300]
+                                (fn [{:keys [c] :as ctx}]
+                                  (log! ctx "after release: on-move calls:" (on-move-count ctx)
+                                        "| e2 at" (where c "e2") "| off the board:" (off-the-board c)))
+                                [:snap "after"]]}
+
+   "topple-twice" {:fen scholars-mate :input #{}
+                   :steps [(fn [{:keys [c]}] (board3d/topple-kings! c #{:black}))
+                           [:wait 250]
+                           (fn [{:keys [c] :as ctx}]
+                             (log! ctx "black king tip at 250 ms:" (format "%.1f" (tip-angle c "e8")))
+                             (board3d/topple-kings! c #{:black :white}))
+                           [:wait 900]
+                           (fn [{:keys [c] :as ctx}]
+                             (log! ctx "after both: black tip" (tip-angle c "e8") "white tip" (tip-angle c "e1"))
+                             (board3d/topple-kings! c #{:black :white}))
+                           [:wait 250]
+                           (fn [{:keys [c] :as ctx}]
+                             (log! ctx "250 ms after toppling them again: black tip" (tip-angle c "e8") "white tip" (tip-angle c "e1")))
+                           [:snap "fallen"]
+                           (fn [{:keys [c] :as ctx}]
+                             (board3d/set-position! c (board scholars-mate))
+                             (log! ctx "after set-position!: black tip" (tip-angle c "e8") "white tip" (tip-angle c "e1")))
+                           [:wait 50] [:snap "stood-up"]]}
+
+   "superseded" {:steps [(fn [ctx]
+                           (board3d/animate-move!
+                            (:c ctx) {:from (sq "e2") :to (sq "e4")}
+                            (fn []
+                              (log! ctx "on-finished e2-e4; starting g1-f3 from inside it")
+                              (board3d/animate-move! (:c ctx) {:from (sq "g1") :to (sq "f3")}
+                                                     #(log! ctx "on-finished g1-f3")))))
+                         [:wait 60]
+                         (fn [ctx]
+                           (log! ctx "starting d2-d4 while e2-e4 runs")
+                           (board3d/animate-move! (:c ctx) {:from (sq "d2") :to (sq "d4")}
+                                                  #(log! ctx "on-finished d2-d4"))
+                           (log! ctx "animate-move! d2-d4 returned"))
+                         [:wait 800]
+                         (fn [{:keys [c] :as ctx}]
+                           (log! ctx "pieces on e4 d4 f3:" (mapv #(:piece (entry c %)) ["e4" "d4" "f3"])
+                                 "| off the board:" (off-the-board c)
+                                 "| move running:" (some? (:move @(:state c)))))
+                         [:snap "after"]]}})
 
 ;; ---------------------------------------------------------------- driver
 

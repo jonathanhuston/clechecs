@@ -96,12 +96,16 @@
 
 (deftest slab-picking
   (is (geo/point-in-polygon? plate 0.0 -0.5)) (is (not (geo/point-in-polygon? plate 0.31 -0.5)))
-  (let [slab {:at [0.0 0.0] :yaw 0.0 :outline plate :front -0.0625}]
+  (let [slab {:at [0.0 0.0] :yaw 0.0 :outline plate :thickness 0.125}]
     (is (close? (- 10.0 0.0625) (geo/slab-hit {:origin [0.0 -0.5 -10.0] :dir [0.0 0.0 1.0]} slab)))
     (is (nil? (geo/slab-hit {:origin [0.5 -0.5 -10.0] :dir [0.0 0.0 1.0]} slab)) "beside it")
     (is (nil? (geo/slab-hit {:origin [0.0 -1.5 -10.0] :dir [0.0 0.0 1.0]} slab)) "above it")
-    (is (nil? (geo/slab-hit {:origin [0.0 -0.5 10.0] :dir [0.0 0.0 1.0]} slab)) "behind the ray"))
-  (let [slab {:at [2.0 1.0] :yaw 90.0 :outline plate :front -0.0625}]
+    (is (nil? (geo/slab-hit {:origin [0.0 -0.5 10.0] :dir [0.0 0.0 1.0]} slab)) "behind the ray")
+    ;; looking down at 45 degrees onto the top rim: above the outline at the front
+    ;; face, inside it at the back face
+    (is (close? 0.5625 (geo/slab-hit {:origin [0.0 -1.5 -0.5] :dir [0.0 1.0 1.0]} slab)) "the top rim")
+    (is (close? 9.9375 (geo/slab-hit {:origin [0.0 -0.5 10.0] :dir [0.0 0.0 -1.0]} slab)) "from behind, the back face"))
+  (let [slab {:at [2.0 1.0] :yaw 90.0 :outline plate :thickness 0.125}]
     (is (close? (- 12.0 0.0625) (geo/slab-hit {:origin [-10.0 -0.5 1.2] :dir [1.0 0.0 0.0]} slab)) "turned to face -x")))
 
 (deftest moves

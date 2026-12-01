@@ -32,6 +32,7 @@
            (java.awt.geom Ellipse2D$Double Rectangle2D$Double)
            (java.awt.image BufferedImage)
            (javafx.animation Interpolator KeyFrame KeyValue Timeline)
+           (javafx.application Platform)
            (javafx.beans.property DoubleProperty SimpleDoubleProperty)
            (javafx.beans.value ChangeListener)
            (javafx.event EventHandler)
@@ -39,7 +40,7 @@
            (javafx.scene AmbientLight Group Node PerspectiveCamera PointLight
                          SceneAntialiasing SnapshotParameters SubScene)
            (javafx.scene.image Image PixelFormat WritableImage)
-           (javafx.scene.input MouseEvent ScrollEvent)
+           (javafx.scene.input MouseButton MouseEvent ScrollEvent)
            (javafx.scene.layout Pane)
            (javafx.scene.paint Color PhongMaterial)
            (javafx.scene.shape CullFace MeshView TriangleMesh Box)
@@ -523,25 +524,30 @@
   "The square of the standing piece whose slab is nearest the camera under the ray."
   [c ray]
   (let [{:keys [entries toppled held]} @(:state c)
-        yaw (.get ^DoubleProperty (:yaw c))
-        front (- (/ geo/slab-thickness 2.0))]
+        yaw (.get ^DoubleProperty (:yaw c))]
     (->> entries
          (keep (fn [[sq e]]
                  (when-not (or (contains? toppled sq) (= sq held))
                    (let [[x _ z] (position-of e)]
-                     (when-let [t (geo/slab-hit ray {:at [x z] :yaw yaw :front front
+                     (when-let [t (geo/slab-hit ray {:at [x z] :yaw yaw :thickness geo/slab-thickness
                                                      :outline (:outline (piece-parts (:piece e)))})]
                        [t sq])))))
          (sort-by first)
          first
          second)))
 
+(declare press!)
+
 (defn pointer-press!
   "The pointer went down at node-local pixel (x, y). Selects a piece of a side
   that has input (lighting its targets), moves the selected piece to a pressed
-  target, or else deselects and starts orbiting the camera."
+  target, or else deselects and starts orbiting the camera (stopping any camera
+  swing). Ignored while an earlier press has not been released."
   [c x y]
-  (stop-view-animation! c)
+  (when-not (:press @(:state c))
+    (press! c x y)))
+
+(defn- press! [c x y]
   (when (:held @(:state c)) (cancel-pick! c))
   (let [{:keys [opts state]} c
         st @state
@@ -565,7 +571,8 @@
         ((:on-move opts) from hit))
 
       :else
-      (do (swap! state assoc :press {:mode :orbit :x x :y y
+      (do (stop-view-animation! c)
+          (swap! state assoc :press {:mode :orbit :x x :y y
                                      :yaw0 (.get ^DoubleProperty (:yaw c)) :pitch0 (.get ^DoubleProperty (:pitch c))})
           (deselect! c)))))
 
@@ -626,15 +633,26 @@
     (geo/project (view-pose c) (.getFieldOfView camera) (.getWidth subscene) (.getHeight subscene) [x 0.0 z])))
 
 (defn- install-mouse!
-  "Mouse presses, drags and releases go to the pointer functions; scroll zooms."
+  "Primary-button presses, drags and releases go to the pointer functions; scroll zooms."
   [{:keys [^SubScene subscene ^Pane pane ^DoubleProperty distance] :as c}]
   (let [local (fn [^MouseEvent e] (.sceneToLocal pane (.getSceneX e) (.getSceneY e)))
-        handler (fn [f] (reify EventHandler
-                          (handle [_ e]
-                            (let [^Point2D p (local e)] (f c (.getX p) (.getY p))))))]
-    (.setOnMousePressed subscene (handler pointer-press!))
-    (.setOnMouseDragged subscene (handler pointer-drag!))
-    (.setOnMouseReleased subscene (handler pointer-release!))
+        ;; only the primary button moves pieces and orbits; other buttons' events
+        ;; (a right-click or two-finger click during a drag) are ignored
+        handler (fn [primary? f] (reify EventHandler
+                                   (handle [_ e]
+                                     (let [^MouseEvent e e]
+                                       (when (primary? e)
+                                         (let [^Point2D p (local e)] (f c (.getX p) (.getY p))))))))
+        button? (fn [^MouseEvent e] (= MouseButton/PRIMARY (.getButton e)))
+        held? (fn [^MouseEvent e] (.isPrimaryButtonDown e))
+        press (fn [c x y]
+                ;; a primary press while one is still recorded means its release was
+                ;; lost (the window lost the mouse mid-drag): end that one here first
+                (when (:press @(:state c)) (pointer-release! c x y))
+                (pointer-press! c x y))]
+    (.setOnMousePressed subscene (handler button? press))
+    (.setOnMouseDragged subscene (handler held? pointer-drag!))
+    (.setOnMouseReleased subscene (handler button? pointer-release!))
     (.setOnScroll subscene
                   (reify EventHandler
                     (handle [_ e]
@@ -754,13 +772,13 @@
 (defn set-input!
   "Let the pieces of `sides` (a set of :white/:black) be picked up; #{} turns piece
   input off. A selection or drag of a piece whose side loses input is cancelled
-  (the piece glides home). Camera orbit and zoom always work."
+  (the piece glides home). A piece already dropped and reported with on-move is
+  left where it is, for the shell's answer. Camera orbit and zoom always work."
   [c sides]
   (let [{:keys [state]} c
         sides (set sides)
-        {:keys [selected held entries]} (swap! state assoc :input sides)
-        picked (or selected held)]
-    (when (and picked (not (some-> (entries picked) :piece side sides)))
+        {:keys [selected entries]} (swap! state assoc :input sides)]
+    (when (and selected (not (some-> (entries selected) :piece side sides)))
       (cancel-pick! c))))
 
 (defn set-highlights!
@@ -777,33 +795,40 @@
 (defn animate-move!
   "Play a move: {:from :to :captured-sq :rook {:from :to} :promo piece}. The piece
   slides from wherever it is (a dropped piece from where it was let go) to `to`
-  over 220 ms; a piece on :captured-sq rises and fades over 200 ms; a castling
-  rook moves at the same time, hopping over the king; with :promo the slab is
-  swapped for that piece on arrival. Piece input is off while it runs. Calls
-  (on-finished) once, on the JavaFX thread, when everything has finished, unless
-  set-position! interrupts it first. A move already running is completed at once."
+  over 220 ms; a piece on :captured-sq rises and fades over 200 ms, and so does a
+  piece found on `to` even without :captured-sq; a castling rook moves at the same
+  time, hopping over the king; with :promo the slab is swapped for that piece on
+  arrival. Piece input is off while it runs.
+
+  Calls (on-finished) exactly once, on the JavaFX thread, when everything has
+  finished, unless set-position! interrupts it first (then never). From
+  on-finished the shell may call anything here, including animate-move! and
+  set-position!. If animate-move! is called again while a move is running, the
+  running move is completed at once and its on-finished is delivered later
+  (Platform/runLater), after the new move has started, never from inside this call."
   [c {:keys [from to captured-sq rook promo]} on-finished]
-  (let [{:keys [state ^Group pieces]} c]
-    (when-let [finish (:finish (:move @state))] (finish))
+  (let [{:keys [state]} c]
+    (when-let [finish (:finish (:move @state))] (finish :superseded))
     (let [{:keys [held press selected]} @state
           dragged (when (:dragging? press) selected)]
       ;; a different piece lifted by the user goes home; the mover keeps its place
       (swap! state assoc :press (when (= :orbit (:mode press)) press) :held nil)
       (deselect! c)
       (doseq [sq [held dragged] :when (and sq (not= sq from))] (glide-home! c sq)))
-    (doseq [sq [from captured-sq (:from rook)] :when sq] (stop-glide! c sq))
+    (doseq [sq [from to captured-sq (:from rook)] :when sq] (stop-glide! c sq))
     (let [{:keys [entries]} @state
           mover (entries from)
-          victim (when (and captured-sq (not= captured-sq from)) (entries captured-sq))
+          ;; whatever stands where a piece is captured or where the mover lands
+          victim-squares (distinct (remove #(or (nil? %) (= % from)) [captured-sq to]))
+          victims (vec (keep (fn [sq] (when-let [e (entries sq)] [sq e])) victim-squares))
           castle-rook (when rook (entries (:from rook)))
           from-pos (some-> mover position-of)
           from-blob (some-> mover blob-position-of)
           rook-pos (some-> castle-rook position-of)
           ;; a lifted piece comes straight down; one at rest hops
           arc (if (and from-pos (< (double (second from-pos)) -0.01)) 0.0 slide-arc)
-          total (max slide-ms (if victim capture-ms 0.0))
-          entries' (cond-> (dissoc entries from)
-                     captured-sq (dissoc captured-sq)
+          total (max slide-ms (if (seq victims) capture-ms 0.0))
+          entries' (cond-> (apply dissoc entries from victim-squares)
                      castle-rook (-> (dissoc (:from rook)) (assoc (:to rook) castle-rook))
                      mover (assoc to (cond-> mover promo (assoc :piece promo))))
           frame! (fn [f]
@@ -816,29 +841,35 @@
                          (place-blob! mover bx bz)))
                      (when castle-rook
                        (place! castle-rook (geo/move-point rook-pos (home (:to rook)) rook-arc s)))
-                     (when victim
+                     (doseq [[sq victim] victims]
                        (let [u (min 1.0 (/ ms capture-ms))
-                             [x _ z] (home captured-sq)]
+                             [x _ z] (home sq)]
                          (place! victim [x (- (* capture-rise (geo/ease-in-out u))) z])
                          (fade! victim (:piece victim) (- 1.0 u))))))
           done (atom false)
-          finish (fn []
+          finish (fn finish [how]
                    (when (compare-and-set! done false true)
-                     (when-let [^Timeline t (:timeline (:move @state))] (.stop t))
+                     (let [{:keys [move]} @state]
+                       (when (= finish (:finish move))
+                         (when-let [^Timeline t (:timeline move)] (.stop t))))
                      (frame! 1.0)
                      (when (and mover promo) (dress! mover promo))
-                     (when victim (hide! victim))
-                     (swap! state assoc :move nil)
+                     (doseq [[_ victim] victims] (hide! victim))
+                     ;; clear :move only if it is still this move's
+                     (swap! state (fn [st] (if (= finish (:finish (:move st))) (assoc st :move nil) st)))
                      (refresh-marks! c)
-                     (on-finished)))]
-      (when victim
+                     (if (= how :superseded)
+                       (Platform/runLater on-finished)
+                       (on-finished))))]
+      (doseq [[_ victim] victims]
         ;; drawn last, so its fading slab blends over everything behind it
         (.toFront ^Node (:node victim)))
-      ;; the captured piece is spare from now on, so set-position! can reuse it
-      (swap! state (fn [st] (cond-> (assoc st :entries entries' :move {:finish finish})
-                              victim (update :spare conj victim))))
+      ;; captured pieces are spare from now on, so set-position! can reuse them
+      (swap! state (fn [st] (-> st
+                                (assoc :entries entries' :move {:finish finish})
+                                (update :spare into (map second victims)))))
       (refresh-marks! c)
-      (let [t (run-timeline! total frame! finish)]
+      (let [t (run-timeline! total frame! #(finish :done))]
         (swap! state (fn [st] (if (= finish (:finish (:move st))) (assoc-in st [:move :timeline] t) st)))))))
 
 (defn topple-kings!
