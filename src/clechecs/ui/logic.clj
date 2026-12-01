@@ -6,7 +6,11 @@
   State: :game :mode :search-id :thinking? :animating? :pending-promotion
   :hint :hinting? :flipped? :prefs. :hinting? is true while a hint search is
   out; :search-id counts every search issued or invalidated, and replies
-  carrying any other id are dropped."
+  carrying any other id are dropped.
+
+  With [:prefs :highlights?] false the board is plain: every [:highlights …]
+  carries nothing, Hint is unavailable, and the board is told not to mark legal
+  targets ([:show-targets false])."
   (:require [clojure.string :as str]
             [clechecs.engine :as engine]
             [clechecs.engine.levels :as levels]
@@ -24,6 +28,7 @@
 (def ^:private bad-fen "That isn't a valid chess position.")
 (def ^:private bad-pgn "Couldn't read that PGN file.")
 (def ^:private engine-failed "The computer couldn't find a move. You can undo or start a new game.")
+(def ^:private engine-failed-unattended "The computer couldn't find a move. Start a new game to continue.")
 
 (defn init
   "A new game in the saved mode and level."
@@ -54,13 +59,24 @@
   (let [king (if (= :white colour) :wK :bK)]
     (first (keep-indexed #(when (= king %2) %1) (:board pos)))))
 
-(defn- highlights [s]
-  (let [game (:game s)
-        pos (g/position game)
-        m (g/last-move game)]
-    {:last-move (when m [(:from m) (:to m)])
-     :check (when (engine/in-check? pos) (king-square pos (:turn pos)))
-     :hint (:hint s)}))
+(defn- highlights-on? [s] (not (false? (get-in s [:prefs :highlights?]))))
+
+(defn- computers-only? [s]
+  (every? #{:computer} (vals (get-in s [:game :players]))))
+
+(def ^:private no-highlights {:last-move nil :check nil :hint nil})
+
+(defn- highlights
+  "The markings for the board: none at all when highlights are off."
+  [s]
+  (if-not (highlights-on? s)
+    no-highlights
+    (let [game (:game s)
+          pos (g/position game)
+          m (g/last-move game)]
+      {:last-move (when m [(:from m) (:to m)])
+       :check (when (engine/in-check? pos) (king-square pos (:turn pos)))
+       :hint (:hint s)})))
 
 (defn- animation
   "The :animate payload for move m played from pos."
@@ -113,12 +129,16 @@
 
 (defn- show-game
   "Replace the game outright: cancel any search, show the board, topple the
-  kings of a finished game, and let the computer think if it is to move."
+  kings of a finished game, and let the computer think if it is to move. With
+  highlights off it also tells the board so ([:show-targets false]); the board
+  starts out showing targets, so with them on there is nothing to say."
   [sf game]
   (let [[s fx] (cancel-pending sf)]
     (-> [(assoc s :game game :thinking? false :animating? false
                 :pending-promotion nil :hint nil :hinting? false)
-         (conj fx [:show-position (:board (g/position game))])]
+         (cond-> fx
+           (not (highlights-on? s)) (conj [:show-targets false])
+           true (conj [:show-position (:board (g/position game))]))]
         topple
         think-if-due)))
 
@@ -136,10 +156,11 @@
     [(assoc s :pending-promotion nil) [[:snap-back]]]))
 
 (defn- with-highlights
-  "Add [:highlights …] after the board effect when any highlight changed."
+  "Add [:highlights …] after the board effect when any highlight changed and
+  the step has not already said what they are."
   [before [s fx]]
   (let [h (highlights s)]
-    (if (= h (highlights before))
+    (if (or (= h (highlights before)) (some #(= :highlights (first %)) fx))
       [s fx]
       (let [i (first (keep-indexed #(when (#{:animate :show-position} (first %2)) %1) fx))
             at (if i (inc i) (count fx))]
@@ -199,11 +220,12 @@
 
 (defmethod handle :engine-failed [s {:keys [search-id]}]
   (if (and (or (:thinking? s) (:hinting? s)) (= search-id (:search-id s)))
-    [(assoc s :thinking? false :hinting? false) [[:alert engine-failed]]]
+    [(assoc s :thinking? false :hinting? false)
+     [[:alert (if (computers-only? s) engine-failed-unattended engine-failed)]]]
     [s []]))
 
 (defn- hint-allowed? [s]
-  (not (or (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))))
+  (not (or (not (highlights-on? s)) (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))))
 
 (defmethod handle :hint [s _]
   (if-not (hint-allowed? s)
@@ -217,9 +239,6 @@
   (if (and (:hinting? s) (= search-id (:search-id s)))
     [(assoc s :hinting? false :hint (when move [(:from move) (:to move)])) []]
     [s []]))
-
-(defn- computers-only? [s]
-  (every? #{:computer} (vals (get-in s [:game :players]))))
 
 (defn- rewind
   "Undo or redo with f; nothing happens while the computers play each other."
@@ -237,6 +256,15 @@
     (if (and (levels/level level) (not= s s'))
       [s' (if (not= (:prefs s) (:prefs s')) [[:save-prefs (:prefs s')]] [])]
       [s []])))
+
+(defmethod handle :set-highlights [s {:keys [on?]}]
+  (if (or (not (boolean? on?)) (= on? (highlights-on? s)))
+    [s []]
+    (let [[s fx] (if (:hinting? s)       ; only a hint search: the computer's goes on
+                   [(-> s (update :search-id inc) (assoc :hinting? false)) [[:cancel-search]]]
+                   [s []])
+          s (-> s (assoc-in [:prefs :highlights?] on?) (assoc :hint nil))]
+      [s (conj fx [:show-targets on?] [:highlights (highlights s)] [:save-prefs (:prefs s)])])))
 
 (defmethod handle :flip [s _]
   (let [b (not (:flipped? s))]
@@ -324,6 +352,11 @@
      :hint (hint-allowed? s)
      :level (boolean (some #{:computer} (vals (:players game))))}))
 
+(defn toggles
+  "The values of the menu's check items: {:highlights? boolean}."
+  [s]
+  {:highlights? (highlights-on? s)})
+
 (def ^:private san-cache
   "The SAN of the last game the move list was drawn for:
   {:start position :moves [move …] :sans [text …]}."
@@ -363,8 +396,10 @@
 (defn resync
   "[state' effects] that put the board back in step with the game after
   something went wrong in the shell: any search or hint is dropped, a running
-  animation or promotion choice is forgotten, the position, highlights and
-  fallen kings are shown again, and the computer is asked if it is to move."
+  animation or promotion choice is forgotten, the position, highlights, the
+  target-marking setting and fallen kings are shown again, and the computer is
+  asked if it is to move."
   [s]
   (let [[s' fx] (show-game [s []] (:game s))]
-    [s' (conj fx [:highlights (highlights s')])]))
+    [s' (cond-> (conj fx [:highlights (highlights s')])
+          (highlights-on? s') (conj [:show-targets true]))]))

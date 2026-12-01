@@ -16,6 +16,9 @@
   The component knows no chess. It is told which squares a pressed piece may go
   to (`:targets`), reports what the user tried (`:on-move`), and moves pieces
   only when told (animate-move!, snap-back!, set-position!, topple-kings!).
+  With set-show-targets! off the targets still decide what may be picked up and
+  where it may go, but are never marked; a piece selected by a click is raised
+  a little instead, so it reads as in hand.
 
   Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev, :test
   and :run aliases and the packaged app pass it, and `clechecs.main` sets it
@@ -127,6 +130,10 @@
 (def ^:private capture-ms 200.0)
 (def ^:private capture-rise 0.5)
 (def ^:private snap-back-ms 150.0)
+(def ^:private raise
+  "How high a piece selected by a click stands while targets are not shown."
+  0.12)
+(def ^:private raise-ms 100.0)
 (def ^:private topple-ms 600.0)
 
 ;; ---------------------------------------------------------------- pieces
@@ -384,10 +391,14 @@
     (.setAll (.getChildren marks) ^java.util.Collection views)
     views))
 
+(declare sync-raise!)
+
 (defn- refresh-marks!
-  "Draw the highlights and the legal targets of the selected piece."
-  [{:keys [mark-views state]}]
-  (let [{:keys [highlights targets entries]} @state
+  "Draw the highlights and, when they are shown, the legal targets of the
+  selected piece; then raise or lower pieces to match the selection."
+  [{:keys [mark-views state] :as c}]
+  (let [{:keys [highlights show-targets? entries]} @state
+        targets (when show-targets? (:targets @state))
         {:keys [last-move check hint]} highlights
         add (fn [m sq k] (if sq (update m sq (fnil conj #{}) k) m))
         kinds (as-> {} m
@@ -399,7 +410,8 @@
       (let [^MeshView v (nth mark-views sq)]
         (if-let [k (kinds sq)]
           (doto v (.setMaterial (mark-material k)) (.setVisible true))
-          (.setVisible v false))))))
+          (.setVisible v false))))
+    (sync-raise! c)))
 
 ;; ---------------------------------------------------------------- timelines
 
@@ -475,9 +487,11 @@
 ;;   :input       the sides whose pieces may be picked up
 ;;   :selected    the square of the selected (or dragged) piece, or nil
 ;;   :targets     its legal targets
+;;   :show-targets? whether targets are marked (else a clicked selection is raised)
+;;   :raised      the square of the piece raised as the selection, or nil
 ;;   :highlights  as last given to set-highlights!
 ;;   :press       the pointer press in progress: {:mode :piece|:orbit|:none ...}
-;;   :held        the square of a dragged piece left where it was dropped, awaiting the shell
+;;   :held        the square of a dragged (or raised) piece left where it was let go, awaiting the shell
 ;;   :move        the running animate-move!: {:timeline :finish}
 ;;   :glides      {sq timeline} for pieces gliding home
 ;;   :topples     {sq timeline} for kings toppling or toppled; :toppled the squares of fallen kings
@@ -504,6 +518,30 @@
                                    (place-blob! e bx bz)))
                                (fn [] (swap! (:state c) update :glides dissoc sq)))]
           (swap! (:state c) assoc-in [:glides sq] t))))))
+
+(defn- ease-height!
+  "Ease the piece on `sq` up or down to height y (0 on the board) over raise-ms,
+  standing where it is; its shadow stays on the board."
+  [c sq y]
+  (when-let [e (entry-at c sq)]
+    (stop-glide! c sq)
+    (let [[x y0 z] (position-of e)]
+      (when (not= (double y0) (double y))
+        (let [t (run-timeline! raise-ms
+                               (fn [f] (place! e [x (+ y0 (* (- y y0) (geo/ease-in-out f))) z]))
+                               (fn [] (swap! (:state c) update :glides dissoc sq)))]
+          (swap! (:state c) assoc-in [:glides sq] t))))))
+
+(defn- sync-raise!
+  "With targets not shown, keep the piece selected by a click (not one being
+  dragged, which is lifted already) raised, and lower the one that was."
+  [c]
+  (let [{:keys [show-targets? selected press raised]} @(:state c)
+        want (when (and (not show-targets?) selected (not (:dragging? press))) selected)]
+    (when (not= want raised)
+      (swap! (:state c) assoc :raised want)
+      (when raised (ease-height! c raised 0.0))
+      (when want (ease-height! c want (- raise))))))
 
 (defn- deselect! [c]
   (swap! (:state c) assoc :selected nil :targets #{})
@@ -571,7 +609,9 @@
 
       (and (:selected st) (contains? (:targets st) hit))
       (let [from (:selected st)]
-        (swap! state assoc :press {:mode :none})
+        ;; a raised piece stays up, held for the shell's answer like a dropped one
+        (swap! state assoc :press {:mode :none} :raised nil
+               :held (when (= from (:raised st)) from))
         (deselect! c)
         ((:on-move opts) from hit))
 
@@ -603,7 +643,9 @@
       :piece (when (or dragging? (> (Math/hypot dx dy) drag-threshold-px))
                (when-not dragging?
                  (stop-glide! c sq)
-                 (swap! state assoc-in [:press :dragging?] true))
+                 ;; lifted by the drag now, no longer merely raised
+                 (swap! state #(-> % (assoc-in [:press :dragging?] true)
+                                   (update :raised (fn [r] (when (not= r sq) r))))))
                (follow-pointer! c sq x y))
       :orbit (do (.set yaw (+ (double (:yaw0 press)) (* 0.4 dx)))
                  (.set pitch (geo/clamp-pitch (+ (double (:pitch0 press)) (* 0.25 dy)))))
@@ -715,7 +757,7 @@
            :yaw yaw :pitch pitch :distance distance
            :flipped (atom false) :anim (atom nil)
            :state (atom {:entries {} :spare [] :input #{} :selected nil :targets #{}
-                         :highlights {} :press nil :held nil :move nil
+                         :show-targets? true :raised nil :highlights {} :press nil :held nil :move nil
                          :glides {} :topples {} :toppled #{}})}]
     (.bind (.angleProperty yaw-rotate) yaw)
     (.bind (.angleProperty pitch-rotate) (.negate pitch))   ; negative X rotation looks down
@@ -790,6 +832,14 @@
   "Mark the board: {:last-move [from to]|nil :check sq|nil :hint [from to]|nil}."
   [c highlights]
   (swap! (:state c) assoc :highlights highlights)
+  (refresh-marks! c))
+
+(defn set-show-targets!
+  "Mark the legal targets of a selected or dragged piece (true, the default), or
+  never mark them (false): then a piece selected by a click stands raised a
+  little while it is the selection. Takes effect at once, on a selection too."
+  [c on?]
+  (swap! (:state c) assoc :show-targets? (boolean on?))
   (refresh-marks! c))
 
 (defn snap-back!

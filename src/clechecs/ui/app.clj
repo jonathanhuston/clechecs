@@ -254,6 +254,7 @@
 
 (defn- menu-bar [s]
   (let [{:keys [undo redo hint level]} (logic/menu-state s)
+        {:keys [highlights?]} (logic/toggles s)
         selected-level (:level (:game s))]
     {:fx/type :menu-bar
      :use-system-menu-bar true
@@ -269,6 +270,10 @@
                (item "Redo" "Shortcut+Shift+Z" (dispatching {:type :redo}) (not redo))
                separator
                (item "Hint" "Shortcut+T" (dispatching {:type :hint}) (not hint))
+               {:fx/type :check-menu-item
+                :text "Show Highlights"
+                :selected highlights?
+                :on-action (dispatching {:type :set-highlights :on? (not highlights?)})}
                separator
                (item "Open PGN…" "Shortcut+O" {:ui :open-pgn})
                (item "Save PGN…" "Shortcut+S" {:ui :save-pgn})
@@ -428,6 +433,7 @@
     :show-position (board3d/set-position! board arg)
     :animate (board3d/animate-move! board arg #(dispatch! {:type :animation-done}))
     :highlights (board3d/set-highlights! board arg)
+    :show-targets (board3d/set-show-targets! board arg)
     :topple (board3d/topple-kings! board arg)
     :snap-back (board3d/snap-back! board)
     :set-flipped (board3d/set-flipped! board arg)

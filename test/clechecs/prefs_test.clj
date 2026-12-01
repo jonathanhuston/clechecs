@@ -37,3 +37,13 @@
   (let [f (java.io.File/createTempFile "prefs" ".edn")]
     (prefs/save-prefs! f (assoc prefs/defaults :mode :computer-vs-computer))
     (is (= :computer-vs-computer (:mode (prefs/load-prefs f))))))
+
+(deftest highlights-preference
+  (is (true? (:highlights? prefs/defaults)))
+  (let [f (java.io.File/createTempFile "prefs" ".edn")]
+    (spit f "{:level :decent :mode :human-vs-human :window {:width 1000 :height 700}}")
+    (is (true? (:highlights? (prefs/load-prefs f))) "a first-build file gets the default")
+    (spit f "{:highlights? \"no\"}")
+    (is (true? (:highlights? (prefs/load-prefs f))))
+    (spit f "{:highlights? false}")
+    (is (false? (:highlights? (prefs/load-prefs f))))))

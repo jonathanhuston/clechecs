@@ -11,12 +11,14 @@
   (1600 x 900), board-orbit (yaw 35).
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
   drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
-  second-press, held-then-input-off, position-mid-drag, topple-twice, superseded.
+  second-press, held-then-input-off, position-mid-drag, topple-twice, superseded,
+  highlights-off.
 
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
   does not include them): app, app-promotion, app-mate, app-black, app-cvc,
-  app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-huge-prefs, app-quit
+  app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-huge-prefs,
+  app-highlights-off, app-quit
   (which runs a first app in a child JVM, app-quit-child). They snapshot the whole
   window to <out-dir>/<scenario>[-<moment>].png."
   (:require [clechecs.game :as game]
@@ -117,6 +119,11 @@
   [c]
   (vec (sort (keep (fn [[s e]] (when (not= 0.0 (.getY ^Translate (:pos e))) (sq-name s)))
                    (:entries @(:state c))))))
+
+(defn- marks-shown
+  "The squares whose marking quad is visible."
+  [c]
+  (vec (keep-indexed (fn [i ^Node v] (when (.isVisible v) (sq-name i))) (:mark-views c))))
 
 (defn- on-move-count [{:keys [log]}] (count (filter #(str/starts-with? % "on-move") @log)))
 
@@ -333,7 +340,33 @@
                            (log! ctx "pieces on e4 d4 f3:" (mapv #(:piece (entry c %)) ["e4" "d4" "f3"])
                                  "| off the board:" (off-the-board c)
                                  "| move running:" (some? (:move @(:state c)))))
-                         [:snap "after"]]}})
+                         [:snap "after"]]}
+
+   "highlights-off"
+   {:targets {"g1" #{"f3" "h3"}}
+    ;; a shell with highlights off: it plays the move and marks nothing
+    :respond (fn [{:keys [c] :as ctx} from to]
+               (log! ctx "the mover starts at height" (format "%.3f" (height c (sq-name from))))
+               (board3d/animate-move! c {:from from :to to} #(log! ctx "on-finished called")))
+    :steps [(fn [{:keys [c]}] (board3d/set-show-targets! c false))
+            (click "g1") [:wait 200] [:snap "selected"]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "selected g1: height" (format "%.3f" (height c "g1")) "| marks shown:" (marks-shown c)
+                    "| blob y" (.getY ^Translate (:blob-pos (entry c "g1"))))
+              (board3d/set-show-targets! c true))
+            [:wait 200]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "targets shown again: g1 height" (format "%.3f" (height c "g1")) "| marks shown:" (marks-shown c))
+              (board3d/set-show-targets! c false))
+            [:wait 200]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "hidden again: g1 height" (format "%.3f" (height c "g1")) "| marks shown:" (marks-shown c)))
+            (click "f3" 0.0) [:wait 500] [:snap "moved"]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "after the move: f3 height" (format "%.3f" (height c "f3")) "| off the board:" (off-the-board c)
+                    "| marks shown:" (marks-shown c)))
+            (click "e2") [:wait 200]
+            (fn [{:keys [c] :as ctx}] (log! ctx "pressed e2 (no targets): off the board:" (off-the-board c)))]}})
 
 ;; ---------------------------------------------------------------- driver
 
@@ -531,6 +564,20 @@
                   log-title-and-moves
                   (fn [ctx] (log! ctx "levels/choose-async calls on the JavaFX thread took (ms):" (pr-str @think-call-ms)))
                   tray-report]}
+
+   "app-highlights-off"
+   {:steps [(dispatching {:type :set-highlights :on? false})
+            (dispatching {:type :board-move :from 12 :to 28})
+            [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
+            [:wait 150] [:snap nil]
+            log-title-and-moves
+            (fn [ctx] (log! ctx "menu-state:" (pr-str (logic/menu-state (logic-state ctx)))
+                            "| toggles:" (pr-str (logic/toggles (logic-state ctx)))))
+            (fn [{:keys [c] :as ctx}] (log! ctx "board highlights:" (pr-str (:highlights @(:state c)))
+                                            "| show-targets?" (:show-targets? @(:state c))
+                                            "| marks shown:" (marks-shown c)))
+            [:wait 1200]
+            (fn [ctx] (log! ctx "prefs file:" (file-text (:prefs-file ctx))))]}
 
    "app-captures"
    {:steps [(fn [_] (app/dispatch! {:type :new-game :mode :human-vs-human}))

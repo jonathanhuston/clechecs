@@ -375,3 +375,81 @@
             [s' fx'] (run (assoc mate :animating? true) {:type :animation-done})]
         (is (empty? (fx-of fx' :think))) (is (= [[:topple #{:white}]] (fx-of fx' :topple)))
         (is (not (:thinking? s')))))))
+
+;; ---------------------------------------------------------------- Show Highlights
+
+(def blank {:last-move nil :check nil :hint nil})
+(deftest highlights-toggle
+  (is (= [s0 []] (l/step s0 {:type :set-highlights :on? true})) "no change, no effects")
+  (let [[off fx] (run s0 {:type :set-highlights :on? false})]
+    (is (false? (get-in off [:prefs :highlights?])))
+    (is (= [[:show-targets false] [:highlights blank] [:save-prefs (:prefs off)]] fx))
+    (is (= [off []] (l/step off {:type :hint})))
+    (is (not (:hint (l/menu-state off))))
+    (testing "moves are made without markings"
+      (let [[s fx] (run off {:type :board-move :from 12 :to 28})]
+        (is (= 1 (count (fx-of fx :animate))))
+        (is (every? #(= blank (second %)) (fx-of fx :highlights)))))
+    (testing "check is not marked either (Ra1-a8+ would mark e8 with highlights on)"
+      (let [rook-check (g/new-game {:players {:white :human :black :human}
+                                    :start (p/parse-fen "4k3/8/8/8/8/8/8/R3K3 w - - 0 1")})
+            [_ fx-off] (run (assoc off :game rook-check) {:type :board-move :from 0 :to 56})
+            [_ fx-on]  (run (assoc s0 :game rook-check) {:type :board-move :from 0 :to 56})]
+        (is (= 1 (count (fx-of fx-off :animate))))
+        (is (every? #(= blank (second %)) (fx-of fx-off :highlights)))
+        (is (= 60 (:check (second (last (fx-of fx-on :highlights))))))))
+    (testing "turning it back on restores the markings"
+      (let [[moved] (run off {:type :new-game :mode :human-vs-human} {:type :board-move :from 12 :to 28})
+            [on fx] (run moved {:type :set-highlights :on? true})]
+        (is (true? (get-in on [:prefs :highlights?])))
+        (is (= [:show-targets true] (first fx)))
+        (is (= [12 28] (:last-move (second (first (fx-of fx :highlights)))))))))
+  (testing "turning it off cancels a hint in progress and clears a shown hint"
+    (let [[hinting fx] (run s0 {:type :hint})
+          [_ {:keys [search-id]}] (first (fx-of fx :hint-search))
+          [off fx2] (run hinting {:type :set-highlights :on? false})]
+      (is (= [:cancel-search] (first fx2))) (is (not (:hinting? off)))
+      (is (= [off []] (l/step off {:type :hint-result :search-id search-id :move {:from 12 :to 28}})))
+      (let [[shown] (run hinting {:type :hint-result :search-id search-id :move {:from 12 :to 28}})
+            [off2 fx3] (run shown {:type :set-highlights :on? false})]
+        (is (nil? (:hint off2))) (is (= blank (second (first (fx-of fx3 :highlights)))))))))
+(deftest start-up-tells-the-board
+  (let [[_ fx] (run (l/init (assoc prefs/defaults :highlights? false)) {:type :new-game :mode :white-vs-computer})]
+    (is (= [[:show-targets false]] (fx-of fx :show-targets)))))
+
+;; beyond the brief
+(deftest highlights-toggle-edges
+  (testing "the toggle's value is reported for the menu's check mark"
+    (is (= {:highlights? true} (l/toggles s0)))
+    (is (= {:highlights? false} (l/toggles (first (run s0 {:type :set-highlights :on? false}))))))
+  (testing "a value that is not a boolean changes nothing"
+    (is (= [s0 []] (l/step s0 {:type :set-highlights :on? nil})))
+    (is (= [s0 []] (l/step s0 {:type :set-highlights :on? "no"}))))
+  (testing "the exact order, with a hint search outstanding"
+    (let [[hinting] (run s0 {:type :hint})
+          [off fx] (run hinting {:type :set-highlights :on? false})]
+      (is (= [[:cancel-search] [:show-targets false] [:highlights blank] [:save-prefs (:prefs off)]] fx))))
+  (testing "turning it off while the computer thinks leaves the computer thinking"
+    (let [[thinking] (run s0 e2e4 {:type :animation-done})
+          [off fx] (run thinking {:type :set-highlights :on? false})]
+      (is (:thinking? off)) (is (= (:search-id thinking) (:search-id off)))
+      (is (empty? (fx-of fx :cancel-search)))))
+  (testing "turning it off while a move animates leaves the animation running"
+    (let [[animating] (run s0 e2e4)
+          [off fx] (run animating {:type :set-highlights :on? false})]
+      (is (:animating? off)) (is (= [:show-targets :highlights :save-prefs] (mapv first fx)))
+      (is (seq (fx-of (second (run off {:type :animation-done})) :think)))))
+  (testing "resync re-tells the board the setting"
+    (let [[off] (run s0 {:type :set-highlights :on? false} e2e4)
+          [_ fx] (l/resync off)]
+      (is (= [[:show-targets false]] (fx-of fx :show-targets)))
+      (is (every? #(= blank (second %)) (fx-of fx :highlights))))
+    (is (= [[:show-targets true]] (fx-of (second (l/resync s0)) :show-targets))))
+  (testing "init reflects the saved value"
+    (is (false? (:highlights? (l/toggles (l/init (assoc prefs/defaults :highlights? false))))))))
+
+(deftest engine-failure-with-no-human
+  (let [[s fx] (run s0 {:type :new-game :mode :computer-vs-computer})
+        [_ {:keys [search-id]}] (first (fx-of fx :think))]
+    (is (= [[:alert "The computer couldn't find a move. Start a new game to continue."]]
+           (second (run s {:type :engine-failed :search-id search-id}))))))
