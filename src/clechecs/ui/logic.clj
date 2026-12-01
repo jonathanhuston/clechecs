@@ -242,7 +242,7 @@
   (assoc game :players (mode-players (:mode s)) :level (:level (:game s))))
 
 (defmethod handle :paste-fen [s {:keys [text]}]
-  (let [pos (when (string? text) (p/parse-fen (str/trim text)))]
+  (let [pos (when (string? text) (some-> (p/parse-fen (str/trim text)) engine/normalise))]
     (if (and pos (engine/valid-position? pos))
       (show-game [s []] (new-from s (g/new-game {:start pos})))
       [s [[:alert bad-fen]]])))

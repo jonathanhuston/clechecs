@@ -111,6 +111,35 @@
          (let [other (if (= :white (:turn pos)) :black :white)]
            (not (mg/in-check? (b/from-position (assoc pos :turn other))))))))
 
+(def ^:private castling-homes
+  "Castling right -> [king king-square rook rook-square] it needs."
+  {:K [:wK 4 :wR 7] :Q [:wK 4 :wR 0] :k [:bK 60 :bR 63] :q [:bK 60 :bR 56]})
+
+(defn- ep-consistent?
+  "True when pos's :ep square could follow a double pawn push: rank 6 with
+  White to move (rank 3 with Black), empty, the pawn's starting square behind it
+  empty, and an enemy pawn on the square in front of it."
+  [{:keys [board turn ep]}]
+  (let [ep (long ep)
+        white? (= :white turn)
+        [rank from pawn-sq pawn] (if white? [5 (+ ep 8) (- ep 8) :bP] [2 (- ep 8) (+ ep 8) :wP])]
+    (and (= rank (quot ep 8))
+         (nil? (board ep))
+         (nil? (board from))
+         (= pawn (board pawn-sq)))))
+
+(defn normalise
+  "pos with the castling rights and en-passant square its pieces cannot back up
+  removed: a right goes when its king or rook is off its home square, :ep goes
+  unless a pawn can just have double-pushed past it. For positions read from
+  outside (FEN, PGN); positions from `make-move` are already consistent."
+  [pos]
+  (let [board (:board pos)
+        right-ok? (fn [r] (let [[k ks rk rs] (castling-homes r)]
+                            (and (= k (board ks)) (= rk (board rs)))))]
+    (cond-> (update pos :castling #(into #{} (filter right-ok?) %))
+      (and (:ep pos) (not (ep-consistent? pos))) (assoc :ep nil))))
+
 ;; ---------------------------------------------------------------- search
 
 (defn- search*

@@ -304,3 +304,15 @@
 
 (deftest same-window-size-saves-nothing
   (is (= [s0 []] (run s0 {:type :window-resized :width 1180 :height 860}))))
+
+(deftest pasted-fen-is-normalised
+  ;; final review A1: an inconsistent FEN is repaired, and the illegal move refused
+  (let [[s fx] (run hvh {:type :paste-fen :text "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w KQkq - 0 1"})]
+    (is (empty? (fx-of fx :alert)))
+    (is (= #{} (:castling (g/position (:game s)))))
+    (let [[s2 fx2] (run s {:type :board-move :from (p/sq "e1") :to (p/sq "g1")})]
+      (is (= [[:snap-back]] fx2)) (is (empty? (:moves (:game s2))))))
+  (let [[s fx] (run hvh {:type :paste-fen :text "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1"})]
+    (is (empty? (fx-of fx :alert)))
+    (let [[s2 fx2] (run s {:type :board-move :from (p/sq "d5") :to (p/sq "e6")})]
+      (is (= [[:snap-back]] fx2)) (is (empty? (:moves (:game s2)))))))

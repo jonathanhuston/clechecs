@@ -32,3 +32,7 @@
     (is (= #{:k :Q} (:castling f)))
     (is (= (p/sq "d3") (:ep f)))
     (is (= e (p/flip f)))))
+(deftest fen-rejects-inconsistent-fields
+  (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e4 0 1")))
+  (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - x 1")))
+  (is (nil? (p/parse-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 one"))))

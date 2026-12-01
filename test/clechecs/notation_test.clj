@@ -112,3 +112,8 @@
            (n/san-list (n/parse-pgn "1. f3 e5 2. g4 Qh4#0-1 3. a3")))))
   (testing "stand-alone annotations"
     (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "1. e4 ! e5 ?! *"))))))
+
+(deftest pgn-fen-tag-is-normalised
+  ;; final review A1: castling rights the pieces cannot back up are dropped
+  (is (= {:type :bad-pgn :ply 1}
+         (bad-ply "[SetUp \"1\"]\n[FEN \"4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w KQkq - 0 1\"]\n\n1. O-O O-O-O *"))))

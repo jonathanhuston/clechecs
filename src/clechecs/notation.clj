@@ -204,7 +204,7 @@
 
 (defn- start-position [tags]
   (if-let [fen (get tags "FEN")]
-    (let [pos (p/parse-fen fen)]
+    (let [pos (some-> (p/parse-fen fen) e/normalise)]
       (if (and pos (e/valid-position? pos))
         pos
         (throw (bad-pgn "Invalid FEN in PGN" 0))))

@@ -137,3 +137,38 @@
   (let [r (e/search p/start {:max-depth 2 :time-ms nil :cancel nil :noise nil :seed nil
                              :tt-bits nil :history nil})]
     (is (e/legal? p/start (:move r))) (is (= 2 (:depth r)))))
+
+;; ---------------------------------------------------------------- normalise (final review A1)
+
+(defn- norm [f] (e/normalise (pos f)))
+
+(deftest normalise-drops-impossible-castling
+  (let [q (norm "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w KQkq - 0 1")]
+    (is (= #{} (:castling q)))
+    (is (not (e/legal? q {:from 4 :to 6})))
+    (is (not (e/legal? q {:from 4 :to 2}))))
+  (let [q (norm "4k3/8/8/8/8/8/8/4K2N w K - 0 1")]
+    (is (= #{} (:castling q)))
+    (is (not (e/legal? q {:from 4 :to 6}))))
+  (is (= #{:K :q} (:castling (norm "r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1"))))
+  (is (= #{:Q :k} (:castling (norm "4k2r/8/8/8/8/8/8/R3K3 w KQkq - 0 1")))))
+
+(deftest normalise-drops-impossible-en-passant
+  (let [q (norm "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1")]
+    (is (nil? (:ep q)))
+    (is (not (e/legal? q {:from (p/sq "d5") :to (p/sq "e6")}))))
+  (let [q (norm "4k3/8/8/8/8/8/3PP3/4K3 w - e3 0 1")]
+    (is (nil? (:ep q)))
+    (is (not (e/legal? q {:from (p/sq "d2") :to (p/sq "e3")})))))
+
+(deftest normalise-keeps-consistent-positions
+  (is (= p/start (e/normalise p/start)))
+  (let [f "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"]
+    (is (= (pos f) (norm f)))
+    (is (= (p/sq "e3") (:ep (norm f)))))
+  (let [f "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"]
+    (is (= (pos f) (norm f)))))
+
+(deftest validity-of-pawns-on-the-edge
+  (is (not (e/valid-position? (pos "P3k3/8/8/8/8/8/8/4K3 w - - 0 1"))))
+  (is (not (e/valid-position? (pos "4k3/8/8/8/8/8/8/p3K3 w - - 0 1")))))
