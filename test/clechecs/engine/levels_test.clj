@@ -21,7 +21,7 @@
          (try (levels/choose-async {:pos p/start :history [] :moves-uci []} :nope (fn [_]))
               (catch clojure.lang.ExceptionInfo x (:type (ex-data x)))))))
 
-(deftest book-reply-is-asynchronous-and-cancellable
+(deftest book-reply-is-asynchronous
   (let [caller (Thread/currentThread)
         seen (promise)]
     (levels/choose-async {:pos p/start :history [] :moves-uci []} :decent
@@ -29,14 +29,50 @@
     (let [[t r] (deref seen 8000 nil)]
       (is (not= caller t))
       (is (:book? r))
-      (is (e/legal? p/start (:move r)))))
-  (let [got (atom nil)
-        cancel (levels/choose-async {:pos p/start :history [] :moves-uci []} :decent #(reset! got %))]
+      (is (e/legal? p/start (:move r))))))
+
+(defn- threads-named
+  "The live threads with name nm."
+  [nm]
+  (set (filter #(= nm (.getName ^Thread %)) (keys (Thread/getAllStackTraces)))))
+
+(defn- start-and-cancel
+  "Call choose-async on request at level-id and cancel at once. Returns
+  {:threads ts :calls (atom [cancel-returned-before-call? ...])}, where ts are
+  the threads named thread-name started since the call and still alive."
+  [request level-id thread-name]
+  (let [before (threads-named thread-name)
+        cancelled (atom false)
+        calls (atom [])
+        cancel (levels/choose-async request level-id (fn [_] (swap! calls conj @cancelled)))]
     (cancel)
-    (Thread/sleep 200)
-    (is (nil? @got)))
-  (let [got (atom nil)
-        cancel (levels/choose-async {:pos p/start :history [] :moves-uci nil} :fierce #(reset! got %))]
-    (cancel)
-    (Thread/sleep 500)
-    (is (nil? @got))))
+    (reset! cancelled true)
+    {:threads (remove before (threads-named thread-name)) :calls calls}))
+
+(defn- finished?
+  "True when every thread in ts has ended within ms."
+  [ts ms]
+  (every? (fn [^Thread t] (.join t (long ms)) (not (.isAlive t))) ts))
+
+(deftest cancel-stops-book-delivery
+  ;; The book reply is delivered on its own thread at once, so a cancel can
+  ;; race it. The contract: once cancel has returned, the callback is never
+  ;; called. Each call records whether cancel had already returned.
+  (dotimes [_ 50]
+    (let [{:keys [threads calls]} (start-and-cancel {:pos p/start :history [] :moves-uci []}
+                                                    :decent "clechecs-book")]
+      (is (finished? threads 5000))
+      (is (<= (count @calls) 1))
+      (is (not-any? true? @calls)))))
+
+(deftest cancel-stops-search
+  ;; Fierce from the start with no book: an uncancelled search runs for at
+  ;; least half its time limit (1 s or more), so it cannot have delivered before
+  ;; the cancel, and it would still be running after 500 ms. A cancelled search
+  ;; stops within a few thousand nodes; once its thread has ended, no callback
+  ;; can come.
+  (is (>= (long (:time-ms (levels/level :fierce))) 2000))
+  (let [{:keys [threads calls]} (start-and-cancel {:pos p/start :history [] :moves-uci nil}
+                                                  :fierce "clechecs-search")]
+    (is (finished? threads 500))
+    (is (empty? @calls))))
