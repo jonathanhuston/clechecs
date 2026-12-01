@@ -8,9 +8,9 @@
 (set! *unchecked-math* :warn-on-boxed)
 
 (def levels
-  [{:id :terrible :name "Terrible" :max-depth 1 :noise 60 :book? false}
-   {:id :novice   :name "Novice"   :max-depth 2 :noise 30 :book? true}
-   {:id :decent   :name "Decent"   :max-depth 3 :noise 0  :book? true}
+  [{:id :terrible :name "Terrible" :max-depth 1 :noise 225 :book? false}
+   {:id :novice   :name "Novice"   :max-depth 2 :noise 225 :book? true}
+   {:id :decent   :name "Decent"   :max-depth 3 :noise 140 :book? true}
    {:id :strong   :name "Strong"   :time-ms 500  :book? true}
    {:id :fierce   :name "Fierce"   :time-ms 4000 :book? true}])
 
