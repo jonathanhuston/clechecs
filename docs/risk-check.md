@@ -1,0 +1,156 @@
+# Cléchecs risk check (Task 1)
+
+Date: 2026-11-30. Machine: macOS arm64, Homebrew OpenJDK 27.0.1.1, Clojure CLI 1.12.7.
+The spike code lived in `spike/` and has been deleted; this file and
+`docs/risk-check-knight.png` are what is left.
+
+## Results
+
+| Check | Result |
+|---|---|
+| 1. cljfx 1.10.366 + OpenJFX 27.0.1 on JDK 27 | **Pass** on the first try (no fallback versions needed). Without `javafx-web` and `javafx-media` it still loads and runs. |
+| 2. One extruded knight | **Pass** (judged from the snapshot; see notes below). |
+| 3. jpackage `.app` | **Pass.** `open spike/dist/Cléchecs.app` launched it and `pgrep` found it (see the note on the accented name). |
+
+What was checked programmatically, not by eye: the window's stage reported
+`isShowing = true`, and the `MenuBar` reported `isUseSystemMenuBar = true` with its
+`Game` menu, both when run with `clojure -M` and inside the packaged `.app`. **That the
+menu actually appears in the Mac menu bar is not visually verified.**
+
+## Dependencies (copy into `deps.edn`)
+
+The `:deps` map that worked, with web and media excluded:
+
+```clojure
+{org.clojure/clojure        {:mvn/version "1.12.3"}
+ cljfx/cljfx                {:mvn/version "1.10.366"
+                             :exclusions [org.openjfx/javafx-web org.openjfx/javafx-media]}
+ org.openjfx/javafx-base     {:mvn/version "27.0.1"}
+ org.openjfx/javafx-graphics {:mvn/version "27.0.1"}
+ org.openjfx/javafx-controls {:mvn/version "27.0.1"}}
+```
+
+- The `mac-aarch64` native jars (`javafx-graphics$mac-aarch64` etc.) are pulled in
+  automatically by tools.deps through the OpenJFX poms; no classifier needed in `deps.edn`.
+- cljfx declares OpenJFX `22-ea+16`; the top-level entries above override it (`:use-top`).
+- The variant with all five modules (`-base -graphics -controls -media -web` at 27.0.1,
+  no exclusions) also worked. It additionally pulls `org.openjfx/jdk-jsobject 27.0.1`.
+- **JavaFX modules needed:** base, graphics, controls. Not needed: media, web, swing.
+  (The snapshot was written to PNG without `javafx-swing`: copy the `WritableImage`'s
+  `getArgb` pixels into a `java.awt.image.BufferedImage` and use `ImageIO`.)
+- tools.build for the uberjar: `io.github.clojure/tools.build {:mvn/version "0.10.10"}`.
+- Watch out: Jonathan's `~/.clojure/deps.edn` adds top-level deps (rebel-readline,
+  ClojureScript) to every project. The spike used `clojure -Srepro` to keep them out.
+  The tools.build `create-basis {:project "deps.edn"}` uberjar did not include them.
+
+## JVM flags and warnings
+
+- Without flags, JavaFX's native loader prints to stderr:
+  `WARNING: A restricted method in java.lang.System has been called ...
+  java.lang.System::load has been called by com.sun.glass.utils.NativeLibLoader in an
+  unnamed module ... Use --enable-native-access=ALL-UNNAMED to avoid a warning`.
+- With **`--enable-native-access=ALL-UNNAMED`** stderr was completely empty: no
+  exceptions, no "unsupported JavaFX configuration" warning, no Unsafe warnings.
+  Use it for `clojure -J...`, as an AOT-compile java-opt, and in jpackage `--java-options`.
+- AOT compile with `-Dcljfx.skip-javafx-initialization=true` (worked as the brief says).
+- JavaFX reported `javafx.runtime.version = 27.0.1+5`; the jar ships `libprism_mtl`
+  (Metal) as well as es2/sw pipelines.
+
+## jpackage
+
+Build: tools.build `compile-clj` (`:ns-compile '[spike.app]`, java-opts
+`-Dcljfx.skip-javafx-initialization=true --enable-native-access=ALL-UNNAMED`), then
+`b/uber` with `:main 'spike.app'`. The main namespace has `(:gen-class)`; it does not
+extend `javafx.application.Application`, so no "JavaFX runtime components are missing" issue.
+Uberjar size: 15 MB.
+
+Command that worked (from the spike project dir, uberjar copied alone into `jp-input/`):
+
+```sh
+jpackage --type app-image --name Cléchecs --app-version 1.0.0 \
+  --mac-package-identifier com.jonathanhuston.clechecs \
+  --input jp-input --main-jar app.jar --main-class spike.app \
+  --java-options "--enable-native-access=ALL-UNNAMED" \
+  --dest ../dist
+```
+
+Takes about 6 s. Running `Cléchecs.app/Contents/MacOS/Cléchecs` directly printed the
+self-check line (`showing: true useSystemMenuBar: true java: 27.0.1.1 fx: 27.0.1+5`)
+and nothing on stderr.
+
+**Size on disk:** 144 MB (`Contents/runtime` 129 MB = full default JDK image,
+`Contents/app` 14 MB).
+Trimmed variant, also tested and working: adding
+`--add-modules java.base,java.desktop,java.sql,jdk.jfr,jdk.unsupported`
+(the list `jdeps --ignore-missing-deps --print-module-deps --multi-release 27 app.jar`
+printed) gives **89 MB**. Recheck the list once the real app exists.
+
+**Accented name and `pgrep`:** the `.app` directory is stored as NFC (`é` = one code
+point), but the process launched through `open` has an NFD path (`e` + combining
+accent). So `pgrep -f Cléchecs` typed normally finds **nothing**; it is found with
+`pgrep -f "$(printf 'Cle\xcc\x81checs')"` or `pgrep -f 'checs.app'`.
+
+## Step 2: how the knight was built (for the real mesh task)
+
+Snapshot: `docs/risk-check-knight.png`, 1000×750. Left: white knight stretched to
+Diamond Chess's 64:80 box. Centre: white knight as drawn. Right: Black Knight on a dark
+square.
+
+Approach (quick, throwaway, but it worked well):
+
+1. **Mask:** alpha ≥ 128. Keep the largest 8-connected component (the knight images
+   have exactly one, 180 791 px; White and Black Knight masks are identical).
+2. **Trace:** crack-following along pixel edges on the corner grid, inside kept on the
+   right (y down), "turn left if ahead-left pixel is inside, else straight if
+   ahead-right is inside, else turn right" (8-connected). Start at the top-left corner of
+   the topmost-leftmost pixel; stop on returning to that corner (stopping on
+   "same corner and same direction" loops forever because you arrive there heading up).
+   952 corners for the knight.
+3. **Simplify:** Douglas–Peucker on the closed ring (split at the point farthest from
+   vertex 0), epsilon 1.5 px → 73 vertices. The outline still looked clean at this size.
+4. **Triangulate:** plain O(n²) ear clipping → 71 triangles (n − 2, no failures).
+5. **Mesh:** two `MeshView`s per piece in a `Group`:
+   - faces: `TriangleMesh` with front points (z = −t/2, toward the camera) and back
+     points (z = +t/2); texcoords u = px/w, v = py/h (**no v flip**: image y-down
+     matches JavaFX y-down, the drawing came out upright and facing right).
+     Placement: X = (px − w/2)·s, Y = (py − h)·s so the base sits on y = 0 and the
+     piece rises into negative y.
+   - wall: same points, one dummy texcoord, quads between consecutive ring vertices,
+     all faces in smoothing group 1 (smooth shading around the outline; looked good).
+   - **Winding** (default `CullFace.BACK`), with the ring oriented to positive signed
+     area in image coords (y down): front triangle (a,b,c) emitted as **a, c, b**;
+     back as a, b, c on the back points; wall quad for edge i→j as
+     **(f_i, f_j, b_i), (f_j, b_j, b_i)**. The first wall winding tried was inside-out:
+     the symptom was thin vertical slivers sticking up above the outline (the inner
+     sides of the far walls).
+6. **Texture:** the RGBA PNG was flattened to opaque before use (each pixel blended
+   over the piece's edge colour by its alpha: white for White, black for Black). So
+   no transparent texels reach the depth buffer, and no see-through or sorting
+   glitches appeared.
+
+Scene values that looked right:
+
+- Square = 100 units; board = 3×3 `Box`es 100×4×100, top at y = 0; colours `#8c8c8c`
+  and `#0d0d0d`.
+- Knight height 110 units (a little over a square), thickness 12.5 (1/8 square),
+  as-drawn width ≈ 48. Stretched knight: x scale = (64/80)/(310/706) ≈ 1.82.
+- Face material: `PhongMaterial` white diffuse + diffuse map, specular gray 0.15.
+  Wall: `#e6e2da` (white piece) / `#1c1c1c` (black piece), specular gray 0.2.
+- `AmbientLight` gray 0.45; one `PointLight` gray 0.75 at (−250, −450, −350).
+- `PerspectiveCamera(true)`, FOV 30, near 1, far 5000; transforms
+  `Translate(0,−30,0)`, `Rotate(−57, X_AXIS)`, `Translate(0,0,−560)`
+  (negative angle = pitched down, because y is down).
+- `SubScene(root, 1000, 750, true, SceneAntialiasing/BALANCED)`, fill black.
+
+Snapshotting: `(.snapshot subScene nil nil)` called ~1.5 s after the stage was shown
+(from a `PauseTransition` on the FX thread) rendered through the SubScene's own
+camera, with its depth buffer, antialiasing and fill. Not tried: snapshot of a
+SubScene that was never shown.
+
+Things to judge or revisit by eye:
+
+- At 57° the slabs are foreshortened to roughly 0.55 of their height, as the design
+  expects; the top wall strip reads as a thick, lit edge (about 1/6 of the face height).
+- The black knight's near-black wall nearly disappears against the dark square and
+  black background; only its lit top edge reads. The design's "adjust by eye" applies.
+- The texture looks slightly soft at this size (310×706 source drawn at ~100×180 px).
