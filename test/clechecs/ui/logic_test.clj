@@ -280,3 +280,27 @@
   (let [[s] (run s0 {:type :hint})] (is (false? (:hint (l/menu-state s)))))
   (let [[s] (moves hvh "f2f3" "e7e5" "g2g4" "d8h4")]
     (is (= #{} (l/input-sides s))) (is (false? (:hint (l/menu-state s))))))
+
+(deftest move-list-rows
+  (is (= [] (l/move-rows s0)))
+  (let [[s] (moves hvh "e2e4" "e7e5" "g1f3")]
+    (is (= [["1." "e4" "e5"] ["2." "Nf3" ""]] (l/move-rows s))))
+  (testing "a game begun with Black to move starts with … in White's column"
+    (let [s (pasted hvh "4k3/8/8/8/8/8/4P3/4K3 b - - 0 7")]
+      (is (= [] (l/move-rows s)))
+      (let [[s] (moves s "e8d7" "e2e4" "d7e6")]
+        (is (= [["7." "…" "Kd7"] ["8." "e4" "Ke6"]] (l/move-rows s)))))))
+
+(deftest resync-after-trouble
+  (let [[s] (run s0 e2e4)                     ; animating
+        [s' fx] (l/resync s)]
+    (is (not (:animating? s'))) (is (nil? (:pending-promotion s')))
+    (is (= [:show-position (:board (g/position (:game s)))] (first fx)))
+    (is (= [:highlights {:last-move [12 28] :check nil :hint nil}] (first (fx-of fx :highlights))))
+    (is (seq (fx-of fx :think)) "the computer, now to move, is asked"))
+  (let [[s] (moves hvh "f2f3" "e7e5" "g2g4" "d8h4")
+        [_ fx] (l/resync s)]
+    (is (= [[:topple #{:white}]] (fx-of fx :topple))) (is (empty? (fx-of fx :think)))))
+
+(deftest same-window-size-saves-nothing
+  (is (= [s0 []] (run s0 {:type :window-resized :width 1180 :height 860}))))

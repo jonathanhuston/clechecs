@@ -16,12 +16,17 @@
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
   does not include them): app, app-promotion, app-mate, app-black,
-  app-undo-while-thinking, app-resize, app-relaunch. They snapshot the whole
+  app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-quit
+  (which runs a first app in a child JVM, app-quit-child). They snapshot the whole
   window to <out-dir>/<scenario>[-<moment>].png."
   (:require [clechecs.game :as game]
             [clechecs.position :as position]
             [clechecs.prefs :as prefs]
+            [clechecs.engine :as engine]
+            [clechecs.engine.levels :as levels]
+            [clechecs.notation :as notation]
             [clechecs.ui.app :as app]
+            [clechecs.ui.logic :as logic]
             [clechecs.ui.board3d :as board3d]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io]
@@ -454,7 +459,7 @@
 (defn- log-title-and-moves [ctx]
   (let [s (logic-state ctx)]
     (log! ctx "title:" (pr-str (.getTitle (stage-of ctx))))
-    (log! ctx "move list:" (pr-str (mapv #(str/join " " %) (app/move-rows (:game s)))))))
+    (log! ctx "move list:" (pr-str (mapv #(str/join " " %) (logic/move-rows s))))))
 
 (defn- search-threads []
   (count (filter #(and (= "clechecs-search" (.getName ^Thread %)) (.isAlive ^Thread %))
@@ -484,11 +489,99 @@
 
 (defn- file-text [f] (if (.exists (io/file f)) (pr-str (slurp f)) "(no file yet)"))
 
+(defn- trade-game
+  "A Human vs. Human game played by a fixed-seed script that takes the most
+  valuable piece it can at every move (else a random move), never ending the game,
+  until both queens and at least 11 pieces of each side are gone (or 400 plies)."
+  []
+  (let [rng (java.util.Random. 7)
+        value {\Q 9 \R 5 \B 3 \N 3 \P 1 \K 0}]
+    (loop [g (game/new-game {}) ply 0]
+      (let [taken (game/captured g)]
+        (if (or (>= ply 400)
+                (and (every? #(>= (count %) 11) (vals taken))
+                     (some #{:wQ} (:white taken)) (some #{:bQ} (:black taken))))
+          g
+          (let [pos (game/position g)
+                gains (fn [m] (if-let [v (get-in pos [:board (:to m)])] (value (second (name v))) -1))
+                ms (->> (engine/legal-moves pos)
+                        (filter #(nil? (game/result (game/play g %))))
+                        (sort-by #(- (gains %))))
+                best (first ms)]
+            (if-not best
+              g
+              (recur (game/play g (if (pos? (gains best)) best (nth ms (.nextInt rng (count ms))))) (inc ply)))))))))
+
+(defn- tray-report [ctx]
+  (let [trays (vec (.lookupAll (.getRoot (.getScene (stage-of ctx))) ".tray"))
+        moves (.lookup (.getRoot (.getScene (stage-of ctx))) ".move-list")]
+    (doseq [^javafx.scene.layout.FlowPane t trays]
+      (let [kids (.getChildren t)
+            bottom (reduce max 0.0 (map #(.getMaxY (.getBoundsInParent ^Node %)) kids))]
+        (log! ctx "tray:" (count kids) "pieces, height" (.getHeight t)
+              "| lowest piece bottom" (format "%.1f" bottom) "| fits:" (<= bottom (.getHeight t)))))
+    (log! ctx "move list y" (.getMinY (.getBoundsInParent ^Node moves)) "height" (.getHeight ^javafx.scene.layout.Region moves))))
+
+(def ^:private think-call-ms (atom []))
+
 (def app-scenarios
   {"app" {:steps [(dispatching {:type :board-move :from 12 :to 28})
                   [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
                   [:wait 150] [:snap nil]
-                  log-title-and-moves]}
+                  log-title-and-moves
+                  (fn [ctx] (log! ctx "levels/choose-async calls on the JavaFX thread took (ms):" (pr-str @think-call-ms)))
+                  tray-report]}
+
+   "app-captures"
+   {:steps [(fn [_] (app/dispatch! {:type :new-game :mode :human-vs-human}))
+            (fn [_] (app/dispatch! {:type :open-pgn :text (notation/pgn (trade-game) "2026.11.30")}))
+            [:until "the position" idle? 3000]
+            [:wait 300] [:snap nil]
+            (fn [ctx] (log! ctx "captured:" (pr-str (game/captured (:game (logic-state ctx))))
+                            "| plies:" (moves-played ctx) "| title:" (pr-str (.getTitle (stage-of ctx)))))
+            tray-report]}
+
+   "app-resync"
+   {:steps [(fn [ctx]
+              ;; the next animate-move! throws, as a shell bug might
+              (let [real board3d/animate-move! armed (atom true)]
+                (alter-var-root #'board3d/animate-move!
+                                (constantly (fn [c m f]
+                                              (if (compare-and-set! armed true false)
+                                                (throw (ex-info "demo: animate-move! fails once" {}))
+                                                (real c m f)))))
+                (log! ctx "animate-move! will throw once")))
+            (press "e2") (drag-to "e2" "e4") (drop-on "e4")
+            (fn [{:keys [c] :as ctx}]
+              (let [s (logic-state ctx)]
+                (log! ctx "right after the failed move: animating?" (:animating? s) "| thinking?" (:thinking? s)
+                      "| e4 piece at" (where c "e4") "| off the board:" (off-the-board c))))
+            [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
+            log-title-and-moves
+            (fn [{:keys [c] :as ctx}] (log! ctx "board input now:" (pr-str (:input @(:state c)))))]}
+
+   "app-quit"
+   {:before (fn [prefs-file]
+              ;; a first run, in its own JVM, sets the level and quits through Platform/exit
+              (let [bean (java.lang.management.ManagementFactory/getRuntimeMXBean)
+                    cmd (concat [(str (System/getProperty "java.home") "/bin/java")]
+                                (.getInputArguments bean)
+                                ["-cp" (System/getProperty "java.class.path")
+                                 "clojure.main" "-m" "clechecs.demo" "app-quit-child" (str prefs-file)])
+                    proc (.start (.inheritIO (ProcessBuilder. ^java.util.List (vec cmd))))
+                    done? (.waitFor proc 60 java.util.concurrent.TimeUnit/SECONDS)]
+                (println "app-quit: first run exited:" done? "code" (when done? (.exitValue proc))
+                         "| prefs file:" (file-text prefs-file))))
+    :steps [(fn [ctx] (log! ctx "second run: level" (:level (:game (logic-state ctx)))
+                            "| title" (pr-str (.getTitle (stage-of ctx)))))]}
+
+   "app-quit-child"
+   {:steps [(dispatching {:type :set-level :level :strong})
+            (fn [ctx]
+              (println "app-quit (first run): level set to" (:level (:game (logic-state ctx)))
+                       "| prefs writes so far:" @save-count "| file:" (file-text (:prefs-file ctx))
+                       "| Platform/exit now")
+              (Platform/exit))]}
 
    "app-promotion"
    {:steps (concat
@@ -579,8 +672,11 @@
                 (swap! ctx-ref assoc :app a :c (:board a))))
             [:until "the new window" #(some-> (stage-of %) .isShowing) 3000]
             [:wait 300]
+            (fn [ctx] (log! ctx "prefs writes before the relaunch:" @save-count))
+            [:wait 1000]
             (fn [ctx]
               (let [s (logic-state ctx) st (stage-of ctx)]
+                (log! ctx "1 s after relaunch: prefs writes:" @save-count "(none expected: the size is the saved one)")
                 (log! ctx "relaunched: level" (:level (:game s)) "| mode" (:mode s)
                       "| window" (Math/round (.getWidth st)) "x" (Math/round (.getHeight st))
                       "| title" (pr-str (.getTitle st)))))]}})
@@ -620,13 +716,23 @@
                           (done))))))))))
 
 (defn- run-app-scenario! [scenario out]
-  (let [{:keys [steps exit-on-close?] :or {exit-on-close? false}} (app-scenarios scenario)
-        prefs-file (doto (java.io.File/createTempFile "clechecs-demo-prefs" ".edn") (.delete) (.deleteOnExit))
+  (let [{:keys [steps exit-on-close? before] :or {exit-on-close? false}} (app-scenarios scenario)
+        prefs-file (if (= "app-quit-child" scenario)
+                     (io/file out)
+                     (doto (java.io.File/createTempFile "clechecs-demo-prefs" ".edn") (.delete) (.deleteOnExit)))
         log (atom [])
         ctx-ref (atom nil)
         real-save prefs/save-prefs!]
     ;; count the app's prefs writes (the app calls prefs/save-prefs! through its var)
     (alter-var-root #'prefs/save-prefs! (constantly (fn [f m] (swap! save-count inc) (real-save f m))))
+    (let [choose levels/choose-async]
+      (alter-var-root #'levels/choose-async
+                      (constantly (fn [req lv cb]
+                                    (let [t (System/nanoTime) r (choose req lv cb)]
+                                      (when (Platform/isFxApplicationThread)
+                                        (swap! think-call-ms conj (/ (Math/round (/ (- (System/nanoTime) t) 1e4)) 100.0)))
+                                      r)))))
+    (when before (before prefs-file))
     (let [a (or @(app/start! {:prefs-file prefs-file :exit-on-close? exit-on-close?})
                 (throw (ex-info "The app did not start" {})))]
       (reset! ctx-ref {:app a :c (:board a) :log log :out out :scenario scenario :prefs-file prefs-file})

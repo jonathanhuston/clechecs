@@ -11,7 +11,7 @@
             [clechecs.engine :as engine]
             [clechecs.engine.levels :as levels]
             [clechecs.game :as g]
-            [clechecs.notation :as n]
+            [clechecs.position :as position]
             [clechecs.prefs :as prefs]
             [clechecs.ui.board3d :as board3d]
             [clechecs.ui.cutout :as cutout]
@@ -33,7 +33,7 @@
            (javafx.scene.image PixelFormat WritableImage)
            (javafx.scene.input Clipboard ClipboardContent KeyCode KeyEvent)
            (javafx.scene.layout Region)
-           (javafx.stage FileChooser FileChooser$ExtensionFilter Stage)
+           (javafx.stage FileChooser FileChooser$ExtensionFilter Screen Stage)
            (javafx.util Duration)))
 
 (set! *warn-on-reflection* true)
@@ -56,27 +56,48 @@
 ;; ---------------------------------------------------------------- drawings
 
 (def ^:private tray-scale
-  "Screen pixels per drawing pixel for a captured piece: about a third of a board
-  piece at the default window size (pawns get three-quarters of it, as on the board)."
-  0.036)
+  "Screen pixels per drawing pixel for a captured piece: the tallest drawing (the
+  bishop) about 47 px, the others 41-46 px; pawns get three-quarters of it, as on
+  the board."
+  0.058)
 (def ^:private chooser-scale 0.085)
 
-(defn- downscale
-  "img reduced to tw x th by repeated halving with bilinear filtering, which keeps
-  the linework clean, on premultiplied pixels so the transparent surround does not
-  bleed into the edges."
-  ^BufferedImage [^BufferedImage img tw th]
-  (loop [^BufferedImage cur img]
-    (let [w (.getWidth cur) h (.getHeight cur)]
-      (if (and (= w tw) (= h th))
-        cur
-        (let [nw (int (max tw (quot w 2))) nh (int (max th (quot h 2)))
-              out (BufferedImage. nw nh BufferedImage/TYPE_INT_ARGB_PRE)
-              gr (.createGraphics out)]
-          (.setRenderingHint gr RenderingHints/KEY_INTERPOLATION RenderingHints/VALUE_INTERPOLATION_BILINEAR)
-          (.drawImage gr cur 0 0 nw nh nil)
-          (.dispose gr)
-          (recur out))))))
+(def ^:private tray-pad 6)
+(def ^:private tray-height
+  "Room for two rows of the tallest captured pieces, so the move list never moves."
+  (+ (* 2 48) 4 (* 2 tray-pad)))
+
+(defn- box-filter
+  "Area-average resampling of premultiplied channels: src holds h rows of w pixels
+  of 4 doubles; returns th rows of tw pixels. Every target pixel is the mean of
+  the source area it covers, which keeps fine linework even rather than grainy."
+  ^doubles [^doubles src w h tw th]
+  (let [w (long w) h (long h) tw (long tw) th (long th)
+        sx (/ (double w) tw) sy (/ (double h) th)
+        ;; horizontal pass: h rows of tw pixels
+        mid (double-array (* h tw 4))
+        out (double-array (* th tw 4))]
+    (dotimes [tx tw]
+      (let [x0 (* tx sx) x1 (+ x0 sx)]
+        (loop [ix (long (Math/floor x0))]
+          (when (and (< ix w) (< (double ix) x1))
+            (let [wt (/ (- (min x1 (double (inc ix))) (max x0 (double ix))) sx)]
+              (dotimes [y h]
+                (let [si (* 4 (+ (* y w) ix)) di (* 4 (+ (* y tw) tx))]
+                  (dotimes [c 4]
+                    (aset mid (+ di c) (+ (aget mid (+ di c)) (* wt (aget src (+ si c)))))))))
+            (recur (inc ix))))))
+    (dotimes [ty th]
+      (let [y0 (* ty sy) y1 (+ y0 sy)]
+        (loop [iy (long (Math/floor y0))]
+          (when (and (< iy h) (< (double iy) y1))
+            (let [wt (/ (- (min y1 (double (inc iy))) (max y0 (double iy))) sy)]
+              (dotimes [x tw]
+                (let [si (* 4 (+ (* iy tw) x)) di (* 4 (+ (* ty tw) x))]
+                  (dotimes [c 4]
+                    (aset out (+ di c) (+ (aget out (+ di c)) (* wt (aget mid (+ si c)))))))))
+            (recur (inc iy))))))
+    out))
 
 (def ^:private die-cut
   "(die-cut piece) -> the drawing cut to the same outline as its slab on the board,
@@ -87,7 +108,7 @@
      (let [^BufferedImage src (cutout/piece-image piece)
            [[x0 y0] & more] (cutout/outline src)
            path (doto (Path2D$Double.) (.moveTo (double x0) (double y0)))
-           out (BufferedImage. (.getWidth src) (.getHeight src) BufferedImage/TYPE_INT_ARGB_PRE)
+           out (BufferedImage. (.getWidth src) (.getHeight src) BufferedImage/TYPE_INT_ARGB)
            gr (.createGraphics out)]
        (doseq [[x y] more] (.lineTo path (double x) (double y)))
        (.closePath path)
@@ -97,44 +118,63 @@
        out))))
 
 (def ^:private fx-image
-  "(fx-image piece px-height) -> the drawing as a JavaFX image px-height pixels
-  tall, at its own aspect ratio."
+  "(fx-image piece px-height) -> the drawing as a JavaFX image px-height device
+  pixels tall, at its own aspect ratio, area-averaged from the full drawing."
   (memoize
    (fn [piece px-height]
-     (let [^BufferedImage src (die-cut piece)
-           th (int px-height)
-           tw (int (max 1 (Math/round (/ (* (double (.getWidth src)) th) (.getHeight src)))))
-           ^BufferedImage img (downscale src tw th)
-           px (int-array (* tw th))
+     (let [^BufferedImage img (die-cut piece)
+           w (.getWidth img) h (.getHeight img)
+           th (int (max 1 px-height))
+           tw (int (max 1 (Math/round (/ (* (double w) th) h))))
+           argb (.getRGB img 0 0 w h nil 0 w)
+           src (double-array (* 4 w h))
+           _ (dotimes [i (* w h)]
+               (let [p (aget argb i)
+                     a (double (bit-and (unsigned-bit-shift-right p 24) 255))
+                     k (/ a 255.0)]
+                 (aset src (* 4 i) a)
+                 (aset src (+ 1 (* 4 i)) (* k (bit-and (bit-shift-right p 16) 255)))
+                 (aset src (+ 2 (* 4 i)) (* k (bit-and (bit-shift-right p 8) 255)))
+                 (aset src (+ 3 (* 4 i)) (* k (bit-and p 255)))))
+           ^doubles px (box-filter src w h tw th)
+           pre (int-array (* tw th))
+           ch (fn [i] (long (min 255 (Math/round (aget px i)))))
            out (WritableImage. tw th)]
-       (.getRGB img 0 0 tw th px 0 tw)
-       (.setPixels (.getPixelWriter out) 0 0 tw th (PixelFormat/getIntArgbPreInstance) px 0 tw)
+       (dotimes [i (* tw th)]
+         (aset pre i (unchecked-int (bit-or (bit-shift-left (long (ch (* 4 i))) 24)
+                                            (bit-shift-left (long (ch (+ 1 (* 4 i)))) 16)
+                                            (bit-shift-left (long (ch (+ 2 (* 4 i)))) 8)
+                                            (long (ch (+ 3 (* 4 i))))))))
+       (.setPixels (.getPixelWriter out) 0 0 tw th (PixelFormat/getIntArgbPreInstance) pre 0 tw)
        out))))
 
+(defn- piece-height
+  "Screen height of piece's flat drawing at `scale` screen pixels per drawing
+  pixel, pawns at the board's own pawn proportion."
+  ^double [piece scale]
+  (let [^BufferedImage src (cutout/piece-image piece)]
+    (* (double scale) (/ (geo/piece-scale piece) (geo/piece-scale :wQ)) (.getHeight src))))
+
 (defn- piece-view
-  "An image view of piece's drawing at `scale` screen pixels per drawing pixel
-  (relative to the board's own piece scale, so pawns come out smaller)."
-  [piece scale]
-  (let [^BufferedImage src (cutout/piece-image piece)
-        h (* (double scale) (/ (geo/piece-scale piece) (geo/piece-scale :wQ)) (.getHeight src))]
+  "An image view of piece's drawing at `scale`, its pixels made for the display's
+  output scale `os` so it is crisp on a Retina screen."
+  [piece scale os]
+  (let [h (piece-height piece scale)]
     {:fx/type :image-view
-     ;; drawn at twice the size, for Retina screens
-     :image (fx-image piece (Math/round (* 2.0 h)))
+     :image (fx-image piece (Math/round (* (double os) h)))
      :fit-height h
      :preserve-ratio true
      :smooth true}))
 
-;; ---------------------------------------------------------------- views (pure)
+(defn- warm-images!
+  "Make every tray and chooser image ahead of need (off the JavaFX thread)."
+  [os]
+  (doseq [c "wb" k "KQRBNP" :let [piece (keyword (str c k))]]
+    (fx-image piece (Math/round (* (double os) (piece-height piece tray-scale))))
+    (when-not (#{\K \P} k)
+      (fx-image piece (Math/round (* (double os) (piece-height piece chooser-scale)))))))
 
-(defn move-rows
-  "The move list as rows [number white black]; a game begun with Black to move
-  starts with \"…\" in White's column."
-  [game]
-  (let [sans (n/san-list game)
-        start (first (:positions game))
-        sans (if (= :black (:turn start)) (into ["…"] sans) sans)]
-    (map-indexed (fn [i [w b]] [(str (+ (:fullmove start) i) ".") w (or b "")])
-                 (partition-all 2 sans))))
+;; ---------------------------------------------------------------- views (pure)
 
 (defn- label [text cls min-width]
   {:fx/type :label :text text :style-class ["label" cls] :min-width min-width :pref-width min-width})
@@ -143,7 +183,7 @@
   {:fx/type :h-box
    :style-class "move-row"
    :spacing 4
-   :children [(label num "move-number" 32) (label w "move" 62) (label b "move" 62)]})
+   :children [(label num "move-number" 34) (label w "move" 64) (label b "move" 64)]})
 
 (def ^:private follow-latest
   "Keep a scroll pane scrolled to the bottom whenever its content grows."
@@ -152,7 +192,7 @@
       (.addListener (.heightProperty content)
                     (reify ChangeListener (changed [_ _ _ _] (.setVvalue sp (.getVmax sp))))))))
 
-(defn- move-list [game]
+(defn- move-list [s]
   {:fx/type fx/ext-on-instance-lifecycle
    :v-box/vgrow :always
    :on-created follow-latest
@@ -162,28 +202,33 @@
           :hbar-policy :never
           :vbar-policy :as-needed
           :content {:fx/type :v-box
-                    :spacing 2
-                    :children (mapv move-row (move-rows game))}}})
+                    :spacing 3
+                    :children (mapv move-row (logic/move-rows s))}}})
 
-(defn- tray [pieces alignment]
+(def ^:private kind-order {\Q 0 \R 1 \B 2 \N 3 \P 4})
+
+(defn- tray [pieces os alignment]
   {:fx/type :flow-pane
-   :hgap 2 :vgap 6
+   :style-class "tray"
+   :hgap 3 :vgap 4
+   :row-valignment :bottom
    :alignment alignment
-   :pref-wrap-length (- panel-width 22)
-   :min-height 58
-   :children (mapv #(piece-view % tray-scale) pieces)})
+   :pref-wrap-length (- panel-width 24 (* 2 tray-pad))
+   :min-height tray-height :pref-height tray-height :max-height tray-height
+   :children (mapv #(piece-view % tray-scale os)
+                   (sort-by #(kind-order (second (name %))) pieces))})
 
-(defn- side-panel [{:keys [game flipped?]}]
+(defn- side-panel [{:keys [game flipped?] :as s} os]
   (let [taken (g/captured game)
         [top bottom] (if flipped? [:white :black] [:black :white])]
     {:fx/type :v-box
      :style-class "side-panel"
      :min-width panel-width :pref-width panel-width :max-width panel-width
-     :children [(tray (taken top) :top-left)
-                (move-list game)
-                (tray (taken bottom) :bottom-left)]}))
+     :children [(tray (taken top) os :top-left)
+                (move-list s)
+                (tray (taken bottom) os :bottom-left)]}))
 
-(defn- promotion-chooser [{:keys [game]}]
+(defn- promotion-chooser [{:keys [game]} os]
   (let [c (if (= :white (g/turn game)) "w" "b")]
     {:fx/type :stack-pane
      :style-class "promotion-cover"
@@ -195,7 +240,7 @@
                  :on-mouse-pressed {:ui :consume}
                  :children (vec (for [k [:q :r :b :n]]
                                   {:fx/type :button
-                                   :graphic (piece-view (keyword (str c (str/upper-case (name k)))) chooser-scale)
+                                   :graphic (piece-view (keyword (str c (str/upper-case (name k)))) chooser-scale os)
                                    :on-action {:ui :dispatch :event {:type :promotion-chosen :piece k}}}))}]}))
 
 (defn- item
@@ -209,7 +254,7 @@
 
 (defn- menu-bar [s]
   (let [{:keys [undo redo hint level]} (logic/menu-state s)
-        current (:level (:game s))]
+        selected-level (:level (:game s))]
     {:fx/type :menu-bar
      :use-system-menu-bar true
      :menus
@@ -237,7 +282,7 @@
                        :text name
                        :accelerator (str "Shortcut+" (inc i))
                        :toggle-group {:fx/type fx/ext-get-ref :ref ::levels}
-                       :selected (= id current)
+                       :selected (= id selected-level)
                        :disable (not level)
                        :on-action (dispatching {:type :set-level :level id})})
                     levels/levels))}
@@ -254,8 +299,9 @@
 (defn- root-view
   "The whole window, from the app's state and the shell's fixed hooks
   (:board-node, a stable create fn for the board's node; :on-stage)."
-  [{:keys [logic window]} {:keys [board-node on-stage]}]
-  (let [s logic]
+  [{:keys [logic window output-scale]} {:keys [board-node on-stage]}]
+  (let [s logic
+        os (or output-scale 1.0)]
     {:fx/type fx/ext-let-refs
      :refs {::levels {:fx/type :toggle-group}}
      :desc {:fx/type fx/ext-on-instance-lifecycle
@@ -276,8 +322,8 @@
                                   :top (menu-bar s)
                                   :center {:fx/type :stack-pane
                                            :children (cond-> [{:fx/type fx/ext-instance-factory :create board-node}]
-                                                       (:pending-promotion s) (conj (promotion-chooser s)))}
-                                  :right (side-panel s)}}}}}))
+                                                       (:pending-promotion s) (conj (promotion-chooser s os)))}
+                                  :right (side-panel s os)}}}}}))
 
 ;; ---------------------------------------------------------------- background work
 
@@ -350,6 +396,7 @@
   (reset! (:search app) nil))
 
 (defn- think! [app {:keys [search-id level request]}]
+  (cancel-search! app)
   (let [t0 (System/nanoTime)
         cancel (levels/choose-async
                 request level
@@ -363,6 +410,7 @@
     (reset! (:search app) {:id search-id :cancel cancel})))
 
 (defn- hint! [app {:keys [search-id pos history]}]
+  (cancel-search! app)
   (let [cancel (engine/search-async pos {:time-ms hint-ms :history history}
                                     (fn [r]
                                       (later! (fn []
@@ -388,23 +436,34 @@
 
 ;; ---------------------------------------------------------------- dispatch
 
+(defn- apply-step!
+  "Run (f logic-state) -> [state' effects]: keep the state, carry out the effects
+  in order. Returns false if anything threw (each exception is printed)."
+  [{:keys [state] :as app} f]
+  (if-let [effects (try
+                     (let [[s fx] (f (:logic @state))]
+                       (swap! state assoc :logic s)
+                       fx)
+                     (catch Throwable t (.printStackTrace t) nil))]
+    (reduce (fn [ok? e]
+              (try (run-effect! app e) ok?
+                   (catch Throwable t (.printStackTrace t) false)))
+            true effects)
+    false))
+
 (defn dispatch!
   "Feed event to logic/step, keep the new state, carry out its effects in order,
   then give piece input to the side that may move. Runs on the JavaFX thread
-  (from any other thread it is passed there). An exception is printed and the
-  app carries on."
+  (from any other thread it is passed there). If anything throws, the exception
+  is printed and the board is put back in step with the game (logic/resync), so
+  the app stays usable."
   [event]
   (if-not (Platform/isFxApplicationThread)
     (later! #(dispatch! event))
     (when-let [{:keys [state board] :as app} @current]
-      (when-let [effects (try
-                           (let [[s fx] (logic/step (:logic @state) event)]
-                             (swap! state assoc :logic s)
-                             fx)
-                           (catch Throwable t (.printStackTrace t) nil))]
-        (doseq [e effects]
-          (try (run-effect! app e)
-               (catch Throwable t (.printStackTrace t)))))
+      (when-not (apply-step! app #(logic/step % event))
+        (binding [*out* *err*] (println "Cléchecs: resynchronising the board after" (pr-str (:type event))))
+        (apply-step! app logic/resync))
       (try (board3d/set-input! board (logic/input-sides (:logic @state)))
            (catch Throwable t (.printStackTrace t))))))
 
@@ -443,9 +502,21 @@
 
 (defn- close! [app]
   (when (compare-and-set! current app nil)
+    (try (.removeShutdownHook (Runtime/getRuntime) ^Thread (:shutdown-hook app))
+         (catch IllegalStateException _))         ; already shutting down
     (cancel-search! app)
     (flush-prefs! (:saver app))
     (later! #(fx/unmount-renderer (:state app) (:renderer app)))))
+
+(defn- shutdown-hook
+  "For exits that never hide the window (Quit, Platform/exit, System/exit): stop
+  any search and write preferences still waiting for their debounce."
+  ^Thread [app]
+  (Thread. ^Runnable (fn []
+                       (try (cancel-search! app)
+                            (write-pending! (:saver app))
+                            (catch Throwable t (.printStackTrace t))))
+           "clechecs-shutdown"))
 
 (defn- handle-ui!
   "The map event handler: every event the views name goes through here."
@@ -480,7 +551,8 @@
 
 (defn- build! [saved prefs-file exit-on-close?]
   (Platform/setImplicitExit (boolean exit-on-close?))
-  (let [state (atom {:logic (logic/init saved) :window (:window saved)})
+  (let [os (.getOutputScaleX (Screen/getPrimary))
+        state (atom {:logic (logic/init saved) :window (:window saved) :output-scale os})
         stage (atom nil)
         board (board3d/create
                {:on-move (fn [from to] (dispatch! {:type :board-move :from from :to to}))
@@ -488,12 +560,25 @@
         board-node (fn [] (board3d/node board))
         renderer (fx/create-renderer
                   :middleware (fx/wrap-map-desc root-view {:board-node board-node
-                                                           :on-stage #(reset! stage %)})
+                                                           :on-stage (fn [^Stage st]
+                                                                       (reset! stage st)
+                                                                       (.addListener (.outputScaleXProperty st)
+                                                                                     (reify ChangeListener
+                                                                                       (changed [_ _ _ v] (swap! state assoc :output-scale (double v))))))})
                   :opts {:fx.opt/map-event-handler handle-ui!})
         app {:state state :stage stage :board board :renderer renderer
-             :search (atom nil) :saver (prefs-saver prefs-file)}]
+             :search (atom nil) :saver (prefs-saver prefs-file)}
+        app (assoc app :shutdown-hook (shutdown-hook app))]
     (when-let [old @current] (close! old))
     (reset! current app)
+    (.addShutdownHook (Runtime/getRuntime) (:shutdown-hook app))
+    ;; off the JavaFX thread: the captured-piece and chooser images, and the
+    ;; opening book (read on the first look-up; a book hit needs no search)
+    (in-background! "clechecs-warm-up"
+                    (fn []
+                      (try ((levels/choose-async {:pos position/start :history [] :moves-uci []} :novice (fn [_])))
+                           (warm-images! os)
+                           (catch Throwable t (.printStackTrace t)))))
     (fx/mount-renderer state renderer)
     (dispatch! {:type :new-game :mode (:mode saved)})
     app))

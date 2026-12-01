@@ -6,16 +6,22 @@
 }
 
 .side-panel {
-    -fx-background-color: black;
-    -fx-padding: 14 12 14 10;
+    -fx-background-color: #1c1c1c;
+    -fx-padding: 12;
     -fx-spacing: 12;
+}
+
+.tray {
+    -fx-background-color: #262626;
+    -fx-background-radius: 5;
+    -fx-padding: 6;
 }
 
 .move-list,
 .move-list > .viewport {
-    -fx-background: black;
-    -fx-background-color: black;
-    -fx-padding: 0;
+    -fx-background: #1c1c1c;
+    -fx-background-color: #1c1c1c;
+    -fx-padding: 0 0 0 4;
 }
 
 .move-list .scroll-bar:vertical {
@@ -24,7 +30,7 @@
 }
 
 .move-list .scroll-bar .thumb {
-    -fx-background-color: #2e2e2e;
+    -fx-background-color: #3a3a3a;
     -fx-background-radius: 4;
 }
 
@@ -44,7 +50,7 @@
 }
 
 .move-row .move-number {
-    -fx-text-fill: #6e6e6e;
+    -fx-text-fill: #707070;
 }
 
 .promotion-cover {

@@ -311,3 +311,23 @@
      :redo (boolean (seq (:redo game)))
      :hint (hint-allowed? s)
      :level (boolean (some #{:computer} (vals (:players game))))}))
+
+(defn move-rows
+  "The move list as rows [\"n.\" white black], black \"\" until played; a game
+  begun with Black to move shows \"…\" in White's first cell."
+  [s]
+  (let [game (:game s)
+        start (or (first (g/history game)) (g/position game))
+        sans (n/san-list game)
+        sans (if (and (seq sans) (= :black (:turn start))) (into ["…"] sans) sans)]
+    (vec (map-indexed (fn [i [w b]] [(str (+ (:fullmove start) i) ".") w (or b "")])
+                      (partition-all 2 sans)))))
+
+(defn resync
+  "[state' effects] that put the board back in step with the game after
+  something went wrong in the shell: any search or hint is dropped, a running
+  animation or promotion choice is forgotten, the position, highlights and
+  fallen kings are shown again, and the computer is asked if it is to move."
+  [s]
+  (let [[s' fx] (show-game [s []] (:game s))]
+    [s' (conj fx [:highlights (highlights s')])]))
