@@ -25,9 +25,11 @@
                           (on-board-bit (rem s 8) (quot s 8) (long df) (long dr))))))
     a))
 
-(def ^:private ^"[J" KNIGHT
+(def ^"[J" KNIGHT
+  "Indexed by square: the squares a knight there attacks."
   (leaper-table [[1 2] [2 1] [2 -1] [1 -2] [-1 -2] [-2 -1] [-2 1] [-1 2]]))
-(def ^:private ^"[J" KING
+(def ^"[J" KING
+  "Indexed by square: the squares a king there attacks."
   (leaper-table [[0 1] [1 1] [1 0] [1 -1] [0 -1] [-1 -1] [-1 0] [-1 1]]))
 (def ^:private ^"[J" PAWN-ATK
   "Indexed by side * 64 + square: the squares a pawn of that side attacks."
@@ -96,10 +98,14 @@
        ray#
        (bit-xor ray# (aget RAYS (+ ~(* (long d) 64) (- 63 (Long/numberOfLeadingZeros blk#))))))))
 
-(defn- rook-atk ^long [^long s ^long occ]
+(defn rook-atk
+  "Rook attacks from s with occupancy occ (the first blocker each way included)."
+  ^long [^long s ^long occ]
   (bit-or (pos-ray 0 s occ) (pos-ray 1 s occ) (neg-ray 4 s occ) (neg-ray 5 s occ)))
 
-(defn- bishop-atk ^long [^long s ^long occ]
+(defn bishop-atk
+  "Bishop attacks from s with occupancy occ (the first blocker each way included)."
+  ^long [^long s ^long occ]
   (bit-or (pos-ray 2 s occ) (pos-ray 3 s occ) (neg-ray 6 s occ) (neg-ray 7 s occ)))
 
 (defn- attackers

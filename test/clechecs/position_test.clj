@@ -11,6 +11,9 @@
              "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
              "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"]]
     (is (= f (p/fen (p/parse-fen f))))))
+(deftest flip-mirrors-and-recolours-the-board
+  (is (= "4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1"
+         (p/fen (p/flip (p/parse-fen "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"))))))
 (deftest fen-rejects-junk
   (doseq [bad ["" "hello" nil 42 "8/8/8/8/8/8/8 w - - 0 1" "9/8/8/8/8/8/8/8 w - - 0 1"
                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNX w KQkq - 0 1"]]
