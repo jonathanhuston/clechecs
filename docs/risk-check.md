@@ -154,3 +154,25 @@ Things to judge or revisit by eye:
 - The black knight's near-black wall nearly disappears against the dark square and
   black background; only its lit top edge reads. The design's "adjust by eye" applies.
 - The texture looks slightly soft at this size (310×706 source drawn at ~100×180 px).
+
+## Rendering pipeline (found in Task 15): `-Dprism.order=es2` is mandatory
+
+JavaFX 27's default pipeline on macOS is Metal. On Metal, the 3D board draws
+textured meshes without depth-testing them against each other. At low pitch the
+rank-2 pawns are painted over the rank-1 pieces standing in front of them.
+
+What was tried (scenario `board-low`, 1180×860 at 2x):
+
+- **Pipeline:** the verbose log (`-Dprism.verbose=true`) shows `Prism pipeline init order: mtl es2 sw` and `Prism pipeline name = com.sun.prism.mtl.MTLPipeline`.
+- **On screen:** the screen (Robot capture) shows the same fault as the snapshot.
+- **No change:** removing the shadow blobs, `SceneAntialiasing.DISABLED`, and a near clip of 10 instead of 0.5.
+- **Opaque textures:** genuinely opaque piece textures did not help either. The flattened art was encoded as a `TYPE_INT_RGB` PNG and loaded as a `javafx.scene.image.Image`; JavaFX reports its pixel format as `BYTE_RGB`, not premultiplied.
+- **Draw order:** reversing the pieces' draw order hides the fault, which shows depth is not being tested.
+- **Untextured materials:** the same meshes with untextured materials occlude correctly. The textured shadow blobs then paint over the pieces, though.
+- **ES2:** with `-Dprism.order=es2` the log shows `Prism pipeline name = com.sun.prism.es2.ES2Pipeline` and everything renders correctly, still at HiDPI.
+
+Consequences:
+
+- **Every JVM that shows the board must run with `-Dprism.order=es2`:** the `:dev` and `:test` aliases set it, and the packaged app's jpackage `--java-options` must too.
+- **It has to be a JVM option:** `System/setProperty` from `-main` is too late, because loading `clechecs.ui.board3d` already initialises Prism's settings.
+- **Shadow blobs:** the blobs are translucent, so they sit in the scene graph before the pieces. They can then never be painted over a piece on any pipeline.

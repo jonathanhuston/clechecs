@@ -13,9 +13,11 @@
   Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev and :test
   aliases set it). JavaFX 27's default Metal pipeline on macOS does not depth-test
   materials that have a diffuse map, so a slab further back is painted over one in
-  front (and the shadow blobs over the pieces). The ES2 (OpenGL) pipeline renders
-  it correctly. Setting the property from code is unreliable: loading this
-  namespace already initialises Prism's settings."
+  front. This happens even with genuinely opaque (BYTE_RGB) textures, so the
+  piece textures being opaque is not enough; see docs/risk-check.md, \"Rendering
+  pipeline\". The ES2 (OpenGL) pipeline renders it correctly. Setting the property
+  from code is unreliable: loading this namespace already initialises Prism's
+  settings."
   (:require [clechecs.ui.cutout :as cutout]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io])
@@ -121,9 +123,12 @@
                       g (mix (bit-and 0xff (bit-shift-right p 8)) bgg)
                       b (mix (bit-and 0xff p) bb)]
                   (unchecked-int (bit-or (bit-shift-left 0xff 24) (bit-shift-left r 16) (bit-shift-left g 8) b)))))))
-    (let [wi (WritableImage. w h)]
-      (.setPixels (.getPixelWriter wi) 0 0 w h (PixelFormat/getIntArgbInstance) out 0 w)
-      wi)))
+    ;; Handed to JavaFX as an RGB PNG, so the texture has no alpha channel at all.
+    (let [rgb (BufferedImage. w h BufferedImage/TYPE_INT_RGB)
+          bytes (java.io.ByteArrayOutputStream.)]
+      (.setRGB rgb 0 0 w h out 0 w)
+      (ImageIO/write rgb "png" bytes)
+      (Image. (java.io.ByteArrayInputStream. (.toByteArray bytes))))))
 
 (defn- triangle-mesh ^TriangleMesh [{:keys [^floats points ^floats tex-coords ^ints faces]}]
   (doto (TriangleMesh.)
@@ -306,10 +311,12 @@
                                                         [yaw-rotate (Translate. px py pz)]))))
         pieces (Group.)
         blobs (Group.)
-        ;; blobs last: their transparent texels then hide nothing drawn after them
+        ;; blobs before the pieces, so a translucent blob can never be painted over a
+        ;; piece; a piece behind a blob never overlaps it on screen (it rises above
+        ;; its own base, and blobs stay inside their squares)
         root (Group. ^"[Ljavafx.scene.Node;"
                      (into-array Node [(AmbientLight. (Color/gray ambient-level)) point
-                                       (board-node) pieces blobs camera]))
+                                       (board-node) blobs pieces camera]))
         subscene (doto (SubScene. root 1180.0 860.0 true SceneAntialiasing/BALANCED)
                    (.setFill scene-fill)
                    (.setCamera camera)
