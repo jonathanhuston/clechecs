@@ -17,14 +17,15 @@
   to (`:targets`), reports what the user tried (`:on-move`), and moves pieces
   only when told (animate-move!, snap-back!, set-position!, topple-kings!).
 
-  Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev and :test
-  aliases set it). JavaFX 27's default Metal pipeline on macOS does not depth-test
+  Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev, :test
+  and :run aliases and the packaged app pass it, and `clechecs.main` sets it
+  before any JavaFX class loads). JavaFX 27's default Metal pipeline on macOS does not depth-test
   materials that have a diffuse map, so a slab further back is painted over one in
   front. This happens even with genuinely opaque (BYTE_RGB) textures, so the
   piece textures being opaque is not enough; see docs/risk-check.md, \"Rendering
   pipeline\". The ES2 (OpenGL) pipeline renders it correctly. Setting the property
-  from code is unreliable: loading this namespace already initialises Prism's
-  settings."
+  from code once this namespace is loaded is too late: loading it already
+  initialises Prism's settings."
   (:require [clechecs.ui.cutout :as cutout]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io])
@@ -177,7 +178,7 @@
    (fn [piece]
      (let [^BufferedImage img (cutout/piece-image piece)
            w (.getWidth img) h (.getHeight img) s (geo/piece-scale piece)
-           outline (cutout/outline img)
+           outline (cutout/piece-outline piece)
            {:keys [face wall]} (cutout/slab outline {:width w :height h :scale s
                                                      :thickness geo/slab-thickness})
            wall-mesh (triangle-mesh wall)]
@@ -313,7 +314,8 @@
 ;; Each square has one flat quad, its texture drawn for the set of markings on it:
 ;;   :target   a soft dot (a legal target that is empty)
 ;;   :capture  an inset ring (a legal target with a piece on it)
-;;   :last     a soft light tint over the whole square (both squares of the last move)
+;;   :last     a soft tint over the whole square (both squares of the last move):
+;;             it lightens a dark square and, as :last-light, darkens a light one
 ;;   :hint     a dashed light outline (both squares of the hint)
 ;;   :check    a solid muted-red outline (the king's square) - the one accent colour
 
@@ -333,6 +335,9 @@
        (.setRenderingHint g RenderingHints/KEY_STROKE_CONTROL RenderingHints/VALUE_STROKE_PURE)
        (when (kinds :last)
          (.setColor g (awt-colour 255 255 255 0.24))
+         (.fill g (Rectangle2D$Double. 0.0 0.0 n n)))
+       (when (kinds :last-light)
+         (.setColor g (awt-colour 0 0 0 0.34))
          (.fill g (Rectangle2D$Double. 0.0 0.0 n n)))
        (when (kinds :check)
          (let [w (frac 0.07) i (+ (frac 0.03) (/ w 2.0))]
@@ -386,7 +391,7 @@
         {:keys [last-move check hint]} highlights
         add (fn [m sq k] (if sq (update m sq (fnil conj #{}) k) m))
         kinds (as-> {} m
-                (reduce #(add %1 %2 :last) m last-move)
+                (reduce #(add %1 %2 (if (odd? (+ (mod %2 8) (quot %2 8))) :last-light :last)) m last-move)
                 (reduce #(add %1 %2 :hint) m hint)
                 (add m check :check)
                 (reduce #(add %1 %2 (if (entries %2) :capture :target)) m targets))]

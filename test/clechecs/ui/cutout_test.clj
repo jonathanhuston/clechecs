@@ -144,3 +144,8 @@
                             v (signed-volume face wall)]]
       (is (pos? v) (str pc))
       (is (< (Math/abs (- 1.0 (/ v expected))) 0.03) (str pc)))))
+
+(deftest piece-outlines-are-traced-once
+  ;; final review B11
+  (is (= (c/outline (c/piece-image :wN)) (c/piece-outline :wN)))
+  (is (identical? (c/piece-outline :wN) (c/piece-outline :wN))))

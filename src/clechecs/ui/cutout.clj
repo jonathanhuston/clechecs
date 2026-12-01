@@ -184,6 +184,10 @@
       ;; the trace is clockwise on screen; reverse it
       (vec (reverse (simplify (vec ring) 1.0))))))
 
+(def piece-outline
+  "(piece-outline :wN) -> (outline (piece-image :wN)), traced once per run."
+  (memoize (fn [piece] (outline (piece-image piece)))))
+
 ;; ---------------------------------------------------------------- triangulate
 
 (defn- cross
