@@ -12,7 +12,8 @@
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
   drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
   second-press, held-then-input-off, position-mid-drag, topple-twice, superseded,
-  highlights-off, highlights-off-repress, touch-move.
+  highlights-off, highlights-off-repress, touch-move, raised-head-press,
+  orbit-from-target-hidden, click-target-hidden, orbit-from-target-locked.
 
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
@@ -148,8 +149,45 @@
 
 ;; ---------------------------------------------------------------- scenarios
 
+(defn- raised-head-point
+  "A node-local pixel straight above square s's centre on screen, in the middle
+  of the strip where the ray meets the slab of the (raised) piece on s as it is
+  drawn but would miss it standing on the board, and the square under the ray
+  is another one. Found from the projection; inspection only (private helpers)."
+  [c s]
+  (let [e (entry c s)
+        y0 (double (.getY ^Translate (:pos e)))
+        outline (:outline (#'board3d/piece-parts (:piece e)))
+        [sx sy] (board3d/square->screen c (sq s))
+        [x z] (geo/square-center (sq s))
+        slab (fn [base] {:at [x z] :base base :yaw (yaw c) :thickness geo/slab-thickness :outline outline})
+        strip (vec (for [k (range 0 4000) :let [py (- (double sy) (* 0.25 k))
+                                                ray (#'board3d/ray-at c sx py)]
+                         :when (and (geo/slab-hit ray (slab y0)) (nil? (geo/slab-hit ray (slab 0.0)))
+                                    (not= (sq s) (#'board3d/square-at c sx py)))]
+                     py))
+        py (nth strip (quot (count strip) 2))
+        ray (#'board3d/ray-at c sx py)]
+    {:x sx :y py :at-rest (some? (geo/slab-hit ray (slab 0.0))) :raised (some? (geo/slab-hit ray (slab y0)))
+     :square (sq-name (#'board3d/square-at c sx py))}))
+
+(defn- orbit-from
+  "Press on square s, drag 40 px to the right, release; log what happened."
+  [s]
+  (fn [{:keys [c] :as ctx}]
+    (let [[x y] (at c s 0.0) y0 (yaw c)]
+      (board3d/pointer-press! c x y)
+      (log! ctx "pressed" s ": on-move calls" (on-move-count ctx))
+      (doseq [i (range 1 11)] (board3d/pointer-drag! c (+ x (* 4.0 i)) y))
+      (board3d/pointer-release! c (+ x 40.0) y)
+      (log! ctx "dragged 40 px from" s "and released: on-move calls" (on-move-count ctx)
+            "| camera yaw" (format "%.1f -> %.1f" y0 (yaw c))
+            "| selected" (sq-name (:selected @(:state c)))))))
+
 (def ^:private start-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
 (def ^:private e4-d5 "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
+(def ^:private e4-e5 "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
+(def ^:private queen-targets {"d1" #{"e2" "f3" "g4" "h5"}})
 (def ^:private scholars-mate "r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4")
 
 (defn- static [setup] {:static? true :steps [setup]})
@@ -431,7 +469,54 @@
               (fn [{:keys [c] :as ctx}]
                 (log! ctx "clicked e4: pieces on e2 e4" (mapv #(:piece (entry c %)) ["e2" "e4"])
                       "| selected" (selected c) "| locked" (locked c) "| marks shown:" (marks-shown c)
-                      "| on-finished calls" @(:finished ctx)))]})})
+                      "| on-finished calls" @(:finished ctx)))]})
+
+   "raised-head-press"
+   ;; targets hidden: the clicked e2 pawn stands raised; a press on the top strip
+   ;; of the drawn pawn, where the slab at rest would end and e3 shows behind it
+   {:targets {"e2" #{"e3" "e4"}} :respond reject
+    :steps [(fn [{:keys [c]}] (board3d/set-show-targets! c false))
+            (click "e2") [:wait 250]
+            (fn [{:keys [c] :as ctx}]
+              (let [{:keys [x y at-rest raised square]} (raised-head-point c "e2")]
+                (log! ctx "e2 raised: height" (format "%.3f" (height c "e2")) "| pressing" (format "%.1f" y)
+                      "px, above where the slab at rest ends:" (str "slab at rest hit " at-rest ",")
+                      "raised slab hit" raised "| square under it" square)
+                (board3d/pointer-press! c x y)
+                (board3d/pointer-release! c x y)
+                (log! ctx "after press and release there: on-move calls" (on-move-count ctx)
+                      "| selected" (sq-name (:selected @(:state c))))))
+            [:wait 250]
+            (fn [{:keys [c] :as ctx}] (log! ctx "settled: e2" (offset c "e2")))]}
+
+   "orbit-from-target-hidden"
+   {:fen e4-e5 :targets queen-targets :respond (accept {})
+    :steps [(fn [{:keys [c]}] (board3d/set-show-targets! c false))
+            (click "d1") [:wait 200]
+            (orbit-from "f3")]}
+
+   "click-target-hidden"
+   {:fen e4-e5 :targets queen-targets :respond (accept {})
+    :steps [(fn [{:keys [c]}] (board3d/set-show-targets! c false))
+            (click "d1") [:wait 200]
+            (press "f3" 0.0)
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "pressed f3: on-move calls" (on-move-count ctx) "| selected" (sq-name (:selected @(:state c)))))
+            (release "f3" 0.0)
+            (fn [ctx] (log! ctx "released f3 without dragging: on-move calls" (on-move-count ctx)))
+            [:wait 500] [:snap "moved"]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "after the move: piece on f3" (:piece (entry c "f3")) "| off the board:" (off-the-board c)))]}
+
+   "orbit-from-target-locked"
+   {:fen e4-e5 :targets queen-targets :respond (accept {})
+    :steps [(fn [{:keys [c]}] (board3d/lock-selection! c (sq "d1")))
+            [:wait 50]
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "locked d1: selected" (sq-name (:selected @(:state c))) "| marks shown:" (marks-shown c)))
+            (orbit-from "f3")
+            (fn [{:keys [c] :as ctx}]
+              (log! ctx "locked" (sq-name (get-in @(:state c) [:lock :sq])) "| marks shown:" (marks-shown c)))]}})
 
 ;; ---------------------------------------------------------------- driver
 

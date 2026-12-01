@@ -108,6 +108,18 @@
   (let [slab {:at [2.0 1.0] :yaw 90.0 :outline plate :thickness 0.125}]
     (is (close? (- 12.0 0.0625) (geo/slab-hit {:origin [-10.0 -0.5 1.2] :dir [1.0 0.0 0.0]} slab)) "turned to face -x")))
 
+(deftest raised-slab-picking
+  ;; the plate stands 1.0 high; raised 0.12 it spans y = -0.12 .. -1.12
+  (let [slab {:at [0.0 0.0] :yaw 0.0 :outline plate :thickness 0.125}
+        raised (assoc slab :base -0.12)
+        top-strip {:origin [0.0 -1.06 -10.0] :dir [0.0 0.0 1.0]}
+        bottom-strip {:origin [0.0 -0.06 -10.0] :dir [0.0 0.0 1.0]}]
+    (is (close? (- 10.0 0.0625) (geo/slab-hit top-strip raised)) "the top strip of the raised slab")
+    (is (nil? (geo/slab-hit top-strip slab)) "above the slab at rest")
+    (is (nil? (geo/slab-hit bottom-strip raised)) "under the raised slab, where it stood")
+    (is (close? (- 10.0 0.0625) (geo/slab-hit bottom-strip slab)))
+    (is (close? 0.5625 (geo/slab-hit {:origin [0.0 -1.62 -0.5] :dir [0.0 1.0 1.0]} raised)) "the raised top rim")))
+
 (deftest moves
   (is (= [0.0 0.0 0.0] (geo/move-point [0.0 0.0 0.0] [2.0 0.0 1.0] 0.3 0.0)))
   (is (close-v? [2.0 0.0 1.0] (geo/move-point [0.0 0.0 0.0] [2.0 0.0 1.0] 0.3 1.0)))

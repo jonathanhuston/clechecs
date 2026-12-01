@@ -21,6 +21,10 @@
   a little instead, so it reads as in hand.
   It reports each time the user takes hold of a piece (`:on-touch`), and can be
   told to keep one piece as the selection (lock-selection!), for Touch-Move.
+  A press on a target of the selected piece is a move at once while targets are
+  marked and nothing is locked; with targets not marked or a selection locked it
+  is decided at release: released where it was pressed it is the move, dragged
+  more than 4 px it orbits the camera instead and the selection stays.
 
   Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev, :test
   and :run aliases and the packaged app pass it, and `clechecs.main` sets it
@@ -493,7 +497,8 @@
 ;;   :show-targets? whether targets are marked (else a clicked selection is raised)
 ;;   :raised      the square of the piece raised as the selection, or nil
 ;;   :highlights  as last given to set-highlights!
-;;   :press       the pointer press in progress: {:mode :piece|:orbit|:none ...}
+;;   :press       the pointer press in progress: {:mode :piece|:target|:orbit|:none ...};
+;;                :target is a press on a target decided at release (a move, or an orbit)
 ;;   :held        the square of a dragged (or raised) piece left where it was let go, awaiting the shell
 ;;   :move        the running animate-move!: {:timeline :finish}
 ;;   :glides      {sq timeline} for pieces gliding home
@@ -525,17 +530,20 @@
 (defn- ease-height!
   "Ease the piece on `sq` over raise-ms to height y (0 on the board) exactly
   above its own square, from wherever it is (a glide home it interrupts is
-  finished on the way); its shadow stays on the board below it."
+  finished on the way); its shadow eases from where it is to the square too."
   [c sq y]
   (when-let [e (entry-at c sq)]
     (stop-glide! c sq)
     (let [[x0 y0 z0] (position-of e)
+          [bx0 _ bz0] (blob-position-of e)
           [hx _ hz] (home sq)
           to [hx (double y) hz]]
       (when (not= [x0 y0 z0] to)
         (let [t (run-timeline! raise-ms
-                               (fn [f] (let [k (geo/ease-in-out f)]
-                                         (place! e (mapv (fn [a b] (+ a (* (- b a) k))) [x0 y0 z0] to))))
+                               (fn [f] (let [k (geo/ease-in-out f)
+                                             step (fn [a b] (+ (double a) (* (- (double b) (double a)) k)))]
+                                         (place! e (mapv step [x0 y0 z0] to))
+                                         (place-blob! e (step bx0 hx) (step bz0 hz))))
                                (fn [] (swap! (:state c) update :glides dissoc sq)))]
           (swap! (:state c) assoc-in [:glides sq] t))))))
 
@@ -581,15 +589,16 @@
   (and (contains? (:input st) colour) (nil? (:move st))))
 
 (defn- pick-piece
-  "The square of the standing piece whose slab is nearest the camera under the ray."
+  "The square of the standing piece whose slab is nearest the camera under the ray,
+  each slab tested where it is drawn (a raised or lifted one at its height)."
   [c ray]
   (let [{:keys [entries toppled held]} @(:state c)
         yaw (.get ^DoubleProperty (:yaw c))]
     (->> entries
          (keep (fn [[sq e]]
                  (when-not (or (contains? toppled sq) (= sq held))
-                   (let [[x _ z] (position-of e)]
-                     (when-let [t (geo/slab-hit ray {:at [x z] :yaw yaw :thickness geo/slab-thickness
+                   (let [[x y z] (position-of e)]
+                     (when-let [t (geo/slab-hit ray {:at [x z] :base y :yaw yaw :thickness geo/slab-thickness
                                                      :outline (:outline (piece-parts (:piece e)))})]
                        [t sq])))))
          (sort-by first)
@@ -598,12 +607,23 @@
 
 (declare press!)
 
+(defn- move-selected!
+  "Report the click-move of the selected piece on `from` to `to`."
+  [{:keys [state opts] :as c} from to]
+  ;; a raised piece stays up, held for the shell's answer like a dropped one
+  (swap! state #(assoc % :raised nil :held (when (= from (:raised %)) from)))
+  (deselect! c)
+  ((:on-move opts) from to))
+
 (defn pointer-press!
   "The pointer went down at node-local pixel (x, y). Selects a piece of a side
   that has input (lighting its targets, and calling on-touch if it was not the
   selection already), moves the selected piece to a pressed target, or else
-  deselects and starts orbiting the camera (stopping any camera swing). Ignored
-  while an earlier press has not been released."
+  deselects and starts orbiting the camera (stopping any camera swing). With
+  targets not shown or a selection locked, a press on a target is not a move
+  yet: pointer-release! makes it one if the pointer has not dragged, and a drag
+  orbits the camera instead, the selection kept. Ignored while an earlier press
+  has not been released."
   [c x y]
   (when-not (:press @(:state c))
     (press! c x y)))
@@ -631,12 +651,11 @@
       ;; (a selection only outlives its side's input when it is locked)
       (and (:selected st) (contains? (:targets st) hit)
            (piece-input? st (side (get-in st [:entries (:selected st) :piece]))))
-      (let [from (:selected st)]
-        ;; a raised piece stays up, held for the shell's answer like a dropped one
-        (swap! state assoc :press {:mode :none} :raised nil
-               :held (when (= from (:raised st)) from))
-        (deselect! c)
-        ((:on-move opts) from hit))
+      (if (or (not (:show-targets? st)) (:lock st))
+        ;; unmarked targets, or a locked selection: decided at release
+        (swap! state assoc :press {:mode :target :from (:selected st) :to hit :x x :y y})
+        (do (swap! state assoc :press {:mode :none})
+            (move-selected! c (:selected st) hit)))
 
       :else
       (do (stop-view-animation! c)
@@ -672,16 +691,23 @@
                (follow-pointer! c sq x y))
       :orbit (do (.set yaw (+ (double (:yaw0 press)) (* 0.4 dx)))
                  (.set pitch (geo/clamp-pitch (+ (double (:pitch0 press)) (* 0.25 dy)))))
+      ;; a press on a target that drags is an orbit from here on, not a move
+      :target (when (> (Math/hypot dx dy) drag-threshold-px)
+                (stop-view-animation! c)
+                (swap! state assoc :press {:mode :orbit :x x :y y :yaw0 (.get yaw) :pitch0 (.get pitch)}))
       nil)))
 
 (defn pointer-release!
   "The pointer went up at node-local pixel (x, y). A dragged piece is reported with
   (on-move from to), to being nil unless the pointer is over one of its targets,
   and stays where it was dropped until animate-move!, snap-back! or set-position!.
-  Releasing an undragged press on the piece that was already selected deselects it."
+  Releasing an undragged press on the piece that was already selected deselects it,
+  unless it is locked: then it stays selected. An undragged press on a target that
+  was left for the release (targets not shown, or a selection locked) is the move
+  now: (on-move from to)."
   [c x y]
   (let [{:keys [state opts]} c
-        {:keys [mode sq dragging? was-selected?] :as press} (:press @state)]
+        {:keys [mode sq dragging? was-selected? from to] :as press} (:press @state)]
     (swap! state assoc :press nil)
     (case mode
       :piece (if dragging?
@@ -692,6 +718,11 @@
                  (deselect! c)
                  ((:on-move opts) sq to))
                (when was-selected? (deselect! c)))
+      :target (let [st @state
+                    still? (<= (Math/hypot (- (double x) (double (:x press))) (- (double y) (double (:y press))))
+                               drag-threshold-px)]
+                (when (and still? (= from (:selected st)) (contains? (:targets st) to))
+                  (move-selected! c from to)))
       :orbit (normalize-yaw! c)
       nil)
     nil))
