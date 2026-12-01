@@ -340,3 +340,26 @@
         (< i stop) false
         (= k (aget ks i)) true
         :else (recur (- i 2))))))
+
+(defn key-idx
+  "Index of the current position's key in the key history (st[ST-KEY-IDX])."
+  ^long [^Board b]
+  (aget ^longs (.st b) ST-KEY-IDX))
+
+(defn repetition-draw?
+  "Search draw rule, given the key index of the search root: true when the
+  current position repeats one at or after the root, or repeats positions from
+  before the root at least twice (making this its third occurrence). Looks back
+  no further than the last capture, pawn move or null move."
+  [^Board b ^long root-idx]
+  (let [^longs st (.st b) ^longs ks (.keys b)
+        idx (aget st ST-KEY-IDX)
+        k (aget ks idx)
+        stop (max 0 (- idx (aget st ST-HALFMOVE)))]
+    (loop [i (- idx 2) earlier 0]
+      (cond
+        (< i stop) false
+        (not= k (aget ks i)) (recur (- i 2) earlier)
+        (>= i root-idx) true
+        (>= earlier 1) true
+        :else (recur (- i 2) (inc earlier))))))

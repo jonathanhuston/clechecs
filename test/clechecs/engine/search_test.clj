@@ -58,3 +58,9 @@
 (deftest fifty-move-rule-is-a-draw
   ;; Every White move here is quiet and not a pawn move, so the clock hits 100.
   (is (= 0 (:score (s/search! (board "4k3/8/8/8/8/8/8/Q3K3 w - - 99 80") {:max-depth 4})))))
+
+(deftest takes-free-queen-at-every-depth
+  ;; Shallow depths are where futility and reverse-futility pruning act.
+  (doseq [d [1 2 3 4 5]]
+    (is (= (b/move 28 35 b/CAPTURE)
+           (:move (s/search! (board "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1") {:max-depth d}))))))

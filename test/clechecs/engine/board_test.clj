@@ -1,5 +1,5 @@
 (ns clechecs.engine.board-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [clechecs.position :as p]
             [clechecs.engine.board :as b]))
 
@@ -89,3 +89,27 @@
     (b/make! bd m) (is (= 4 (idx)))
     (b/make-null! bd) (is (= 5 (idx)))
     (b/unmake-null! bd) (b/unmake! bd m) (is (= 3 (idx)))))
+
+(deftest repetition-draw-rule
+  (let [knights [["g1" "f3"] ["g8" "f6"] ["f3" "g1"] ["f6" "g8"]]
+        play (fn [bd n] (doseq [[f t] (take n (cycle knights))]
+                          (b/make! bd (b/move (p/sq f) (p/sq t) 0))))
+        ;; board at the end of n cycle moves, with the earlier positions as history
+        loaded (fn [n] (let [bd (b/from-position p/start)
+                             h (reduce (fn [h [f t]]
+                                         (let [pos (b/to-position bd)]
+                                           (b/make! bd (b/move (p/sq f) (p/sq t) 0))
+                                           (conj h pos)))
+                                       [] (take n (cycle knights)))]
+                         (b/from-position (b/to-position bd) h)))]
+    (testing "a repeat inside the search path is a draw at once"
+      (let [bd (b/from-position p/start) root (b/key-idx bd)]
+        (play bd 4)
+        (is (b/repetition-draw? bd root))))
+    (testing "one occurrence before the root is not enough"
+      (let [bd (loaded 4)]
+        (is (not (b/repetition-draw? bd (b/key-idx bd))))
+        (is (b/repetition? bd) "repetition? keeps its two-fold behaviour")))
+    (testing "two occurrences before the root make a third a draw"
+      (let [bd (loaded 8)]
+        (is (b/repetition-draw? bd (b/key-idx bd)))))))

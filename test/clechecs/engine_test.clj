@@ -102,3 +102,38 @@
 (deftest noise-is-seeded
   (is (= (:move (best kiwi {:max-depth 2 :noise 80 :seed 7}))
          (:move (best kiwi {:max-depth 2 :noise 80 :seed 7})))))
+
+(deftest repetition-through-history
+  ;; K v KQ, Black to move: lost without help (about -1400 for Black). The
+  ;; history is the shuffle Kf7 Qd2 Ke8 Qd1 played twice, so after 1... Kf7
+  ;; the position with White to move would occur for the third time: a draw
+  ;; Black takes. With the shuffle played only once it would be its second
+  ;; occurrence, which is not a draw, and Black stays lost.
+  (let [p0 (pos "4k3/8/8/8/8/8/8/3QK3 b - - 2 2")
+        shuffle [{:from 60 :to 53} {:from 3 :to 11} {:from 53 :to 60} {:from 11 :to 3}]
+        line (reductions e/make-move p0 (concat shuffle shuffle))   ; 9 positions
+        twice (vec (rest (butlast line)))                           ; A B C P0 A B C
+        once (vec (drop 4 (butlast line)))                          ; A B C
+        now (last line)]
+    (is (< (:score (e/search p0 {:max-depth 4})) -500))
+    (let [r (e/search now {:max-depth 4 :history twice})]
+      (is (= 0 (:score r))) (is (= {:from 60 :to 53} (:move r))))
+    (is (< (:score (e/search now {:max-depth 4 :history once})) -500))))
+
+(deftest mate-beats-the-fifty-move-rule
+  ;; Every quiet piece move reaches halfmove 100; Ra8 does so with mate, which
+  ;; must still count as mate (the pawn moves reset the clock and score far less).
+  (let [r (best "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 99 80" {:max-depth 3})]
+    (is (= {:from 0 :to 56} (:move r))) (is (= (- 30000 1) (:score r)))))
+
+(deftest external-cancel-stops-async-search
+  (let [called (atom false) flag (java.util.concurrent.atomic.AtomicBoolean.)]
+    (e/search-async (p/parse-fen kiwi) {:cancel flag} (fn [_] (reset! called true)))
+    (Thread/sleep 100) (.set flag true) (Thread/sleep 400)
+    (is (false? @called))
+    (is (not-any? #(= "clechecs-search" (.getName ^Thread %)) (keys (Thread/getAllStackTraces))))))
+
+(deftest nil-options-are-absent
+  (let [r (e/search p/start {:max-depth 2 :time-ms nil :cancel nil :noise nil :seed nil
+                             :tt-bits nil :history nil})]
+    (is (e/legal? p/start (:move r))) (is (= 2 (:depth r)))))

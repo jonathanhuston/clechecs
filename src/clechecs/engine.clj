@@ -113,31 +113,38 @@
 
 ;; ---------------------------------------------------------------- search
 
-(defn search
-  "Best move for the side to move in pos. Returns
-  {:move mv :score cp :depth d :nodes n :pv [mv ...] :time-ms t} with moves as
-  move maps; :move is nil when there is no legal move. Options are those of
-  `clechecs.engine.search/search!` plus :history, the earlier positions of the
-  game (oldest first) for repetition detection."
-  [pos opts]
-  (let [r (search/search! (b/from-position pos (vec (:history opts []))) opts)]
+(defn- search*
+  [pos opts also-cancel]
+  (let [r (search/search! (b/from-position pos (vec (or (:history opts) []))) opts also-cancel)]
     (assoc r
            :move (some-> (:move r) long decode-move)
            :pv (mapv (fn [m] (decode-move (long m))) (:pv r)))))
+
+(defn search
+  "Best move for the side to move in pos. Returns
+  {:move mv :score cp :depth d :nodes n :pv [mv ...] :time-ms t} with moves as
+  move maps; :move is nil when there is no legal move. Options (nil meaning
+  absent) are those of `clechecs.engine.search/search!` — :max-depth, :time-ms,
+  :cancel (a single AtomicBoolean), :noise, :seed, :tt-bits — plus :history,
+  the earlier positions of the game, oldest first, for repetition detection."
+  [pos opts]
+  (search* pos opts nil))
 
 (defn search-async
   "Run `search` on a daemon thread named clechecs-search and call `callback`
   with the result on that thread. Returns a zero-argument function that cancels
   the search; once it has been called the callback is never called. A :cancel
-  AtomicBoolean in opts is honoured too."
+  AtomicBoolean in opts stops the search the same way. A cancel that races with
+  completion may still let the callback run once, so callers must be prepared
+  to discard a stale result. An exception in the search or the callback is
+  printed to stderr."
   [pos opts callback]
   (let [own (AtomicBoolean.)
-        given (:cancel opts)
-        flags (if given [own given] [own])
-        cancelled? (fn [] (boolean (some #(.get ^AtomicBoolean %) flags)))
+        ^AtomicBoolean given (:cancel opts)
+        cancelled? (fn [] (or (.get own) (and given (.get given))))
         body (fn []
                (try
-                 (let [r (search pos (assoc opts :cancel flags))]
+                 (let [r (search* pos opts own)]
                    (when-not (cancelled?) (callback r)))
                  (catch Throwable t
                    (.printStackTrace t))))]

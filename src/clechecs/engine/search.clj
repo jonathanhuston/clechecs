@@ -29,6 +29,9 @@
 (def ^:const MATE 30000)
 (def ^:private ^:const INF 32000)
 (def ^:private ^:const MAX-PLY 128)
+(def ^:private ^:const NO-SCORE
+  "Sentinel outside every real score."
+  -100000)
 (def ^:private ^:const MATE-BOUND
   "Scores beyond +/- this are mate scores."
   (- MATE MAX-PLY))
@@ -115,7 +118,7 @@
                    ^longs killers ^longs history
                    ^longs pv ^longs pv-len
                    ^longs root-moves ^longs root-scores ^long root-n
-                   ^longs ctl ^objects cancels]
+                   ^long root-idx ^longs ctl ^objects cancels]
   ISearch
 
   (poll [_]
@@ -219,9 +222,18 @@
 
   (negamax [this depth ply alpha beta null-ok]
     (aset pv-len ply ply)
-    (let [^longs st (.st bd)]
-      (if (and (pos? ply) (or (>= (aget st b/ST-HALFMOVE) 100) (b/repetition? bd)))
-        0
+    (let [^longs st (.st bd)
+          ;; draws below the root; checkmate still beats the 50-move rule
+          early (cond
+                  (zero? ply) NO-SCORE
+                  (b/repetition-draw? bd root-idx) 0
+                  (>= (aget st b/ST-HALFMOVE) 100)
+                  (if (and (mg/in-check? bd) (zero? (mg/gen-legal! bd moves (* ply STRIDE))))
+                    (- ply MATE)
+                    0)
+                  :else NO-SCORE)]
+      (if (not= early NO-SCORE)
+        early
         (let [;; mate-distance pruning
               alpha (max alpha (- ply MATE))
               beta (min beta (- MATE ply 1))]
@@ -307,10 +319,10 @@
                           (<= (+ static 100 (* 120 depth)) alpha))
               hbase (* 4096 (b/side bd))
               d1 (dec depth)]
-          (loop [i 0 alpha alpha best (- INF) best-move 0]
+          (loop [i 0 alpha alpha best (- INF) best-move 0 pruned 0]
             (if (= i n)
-              ;; every move pruned as futile: fail low
-              (bit-or (bit-shift-left (if (= best (- INF)) alpha best) 16) best-move)
+              ;; a pruned move is only known to be <= alpha, so the bound cannot be lower
+              (bit-or (bit-shift-left (if (= pruned 1) (max best alpha) best) 16) best-move)
               (let [m (.pick this off i n)
                     quiet (quiet? m)
                     late-quiet (and quiet (pos? i) (not in-check)
@@ -319,7 +331,7 @@
                     gives-check (and late-quiet (boolean (mg/in-check? bd)))]
                 (if (and futile late-quiet (not gives-check))
                   (do (b/unmake! bd m)
-                      (recur (inc i) alpha best best-move))
+                      (recur (inc i) alpha best best-move 1))
                   (let [r (if (and late-quiet (not gives-check) (>= depth 3))
                             (let [r (aget LMR (+ (* (min depth 63) 64) (min i 63)))
                                   r (if pv-node (dec r) r)]
@@ -337,10 +349,10 @@
                     (b/unmake! bd m)
                     (cond
                       (= 1 (aget ctl C-STOPPED)) 0
-                      (<= v best) (recur (inc i) alpha best best-move)
-                      (<= v alpha) (recur (inc i) alpha v m)
+                      (<= v best) (recur (inc i) alpha best best-move pruned)
+                      (<= v alpha) (recur (inc i) alpha v m pruned)
                       (< v beta) (do (.updatePv this ply m)
-                                     (recur (inc i) v v m))
+                                     (recur (inc i) v v m pruned))
                       :else
                       (do
                         (.updatePv this ply m)
@@ -414,12 +426,6 @@
     (aset ms 0 m)
     (aset ss 0 s)))
 
-(defn- cancel-flags
-  "Array of the AtomicBooleans given as :cancel (one, or a collection, or nil)."
-  ^objects [c]
-  (object-array (cond (nil? c) []
-                      (instance? AtomicBoolean c) [c]
-                      :else (vec c))))
 
 (defn- aspirate
   "Search the root at depth d, starting from a narrow window around prev when
@@ -440,29 +446,33 @@
 (defn search!
   "Search board b (left as it was found) and return
   {:move m :score s :depth d :nodes n :pv [m ...] :time-ms t}, moves as engine
-  longs. Options, all optional: :max-depth (default 64), :time-ms, :cancel (an
-  AtomicBoolean, or a collection of them), :noise (centipawns, default 0),
-  :seed, :tt-bits (default 20). Depth 1 always completes; a search stopped by
-  time or :cancel returns the last completed depth. With no legal move, :move is
-  nil and :pv empty."
-  [^Board bd {:keys [max-depth time-ms cancel noise seed tt-bits]
-              :or {max-depth 64 noise 0 tt-bits 20}}]
-  (let [start (System/nanoTime)
-        max-depth (long (max 1 (min (long max-depth) (- MAX-PLY 8))))
-        noise (long noise)
+  longs. Options, all optional, nil meaning absent: :max-depth (default 64),
+  :time-ms, :cancel (a java.util.concurrent.atomic.AtomicBoolean), :noise
+  (centipawns, default 0), :seed, :tt-bits (default 20). The three-argument
+  form also stops when the AtomicBoolean also-cancel is set. Depth 1 always
+  completes; a search stopped by time or cancellation returns the last
+  completed depth. With no legal move, :move is nil and :pv empty."
+  ([bd opts] (search! bd opts nil))
+  ([^Board bd opts also-cancel]
+  (let [{:keys [time-ms cancel seed]} opts
+        max-depth (long (or (:max-depth opts) 64))
+        noise (long (or (:noise opts) 0))
+        tt-bits (long (or (:tt-bits opts) 20))
+        start (System/nanoTime)
+        max-depth (long (max 1 (min max-depth (- MAX-PLY 8))))
         root-moves (long-array STRIDE)
         root-n (mg/gen-legal! bd root-moves 0)]
     (if (zero? root-n)
       {:move nil :score (if (mg/in-check? bd) (- MATE) 0) :depth 0 :nodes 0 :pv []
        :time-ms (ms-since start)}
-      (let [size (bit-shift-left 1 (long tt-bits))
+      (let [size (bit-shift-left 1 tt-bits)
             ctl (long-array 5)
             s (Searcher. bd (long-array size) (long-array size) (dec size)
                          (long-array (* MAX-PLY STRIDE)) (long-array (* MAX-PLY STRIDE))
                          (long-array (* 2 MAX-PLY)) (long-array 8192)
                          (long-array (* MAX-PLY MAX-PLY)) (long-array MAX-PLY)
                          root-moves (long-array STRIDE) root-n
-                         ctl (cancel-flags cancel))
+                         (b/key-idx bd) ctl (object-array (remove nil? [cancel also-cancel])))
             ^longs root-scores (.root-scores s)
             ^longs pv-table (.pv s) ^longs pv-len (.pv-len s)
             full? (pos? noise)]
@@ -498,4 +508,4 @@
                     [m (get (:scores done) m) [m]]))
                 [best-move (:score done) (:pv done)])]
           {:move move :score score :depth (:depth done) :nodes (aget ctl C-NODES)
-           :pv pv :time-ms (ms-since start)})))))
+           :pv pv :time-ms (ms-since start)}))))))
