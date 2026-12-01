@@ -254,7 +254,7 @@
 
 (defn- menu-bar [s]
   (let [{:keys [undo redo hint level]} (logic/menu-state s)
-        {:keys [highlights?]} (logic/toggles s)
+        {:keys [highlights? touch-move?]} (logic/toggles s)
         selected-level (:level (:game s))]
     {:fx/type :menu-bar
      :use-system-menu-bar true
@@ -274,6 +274,10 @@
                 :text "Show Highlights"
                 :selected highlights?
                 :on-action (dispatching {:type :set-highlights :on? (not highlights?)})}
+               {:fx/type :check-menu-item
+                :text "Touch-Move"
+                :selected touch-move?
+                :on-action (dispatching {:type :set-touch-move :on? (not touch-move?)})}
                separator
                (item "Open PGN…" "Shortcut+O" {:ui :open-pgn})
                (item "Save PGN…" "Shortcut+S" {:ui :save-pgn})
@@ -436,6 +440,7 @@
     :show-targets (board3d/set-show-targets! board arg)
     :topple (board3d/topple-kings! board arg)
     :snap-back (board3d/snap-back! board)
+    :lock-selection (board3d/lock-selection! board arg)
     :set-flipped (board3d/set-flipped! board arg)
     :reset-view (board3d/reset-view! board)
     :ask-promotion nil                  ; the chooser is drawn from :pending-promotion
@@ -575,6 +580,7 @@
         stage (atom nil)
         board (board3d/create
                {:on-move (fn [from to] (dispatch! {:type :board-move :from from :to to}))
+                :on-touch (fn [sq] (dispatch! {:type :piece-touched :sq sq}))
                 :targets (fn [from] (logic/targets (:logic @state) from))})
         board-node (fn [] (board3d/node board))
         renderer (fx/create-renderer

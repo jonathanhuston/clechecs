@@ -2,7 +2,7 @@
 
 Cléchecs is a chess program for the Mac with a 3D board, where the pieces are hand-drawn drawings that stand on the squares like cardboard cutouts. Play the computer at one of five strengths (Terrible, Novice, Decent, Strong, Fierce), watch the computer play itself, or play another person at the same machine.
 
-The board marks legal moves, the last move and check, and offers hints. Experienced players can turn Show Highlights off in the Game menu for a plain board, like a physical one: no markings and no Hint.
+The board marks legal moves, the last move and check, and offers hints. Experienced players can turn Show Highlights off in the Game menu for a plain board, like a physical one: no markings and no Hint. Touch-Move, also in the Game menu, enforces the over-the-board rule: once you take hold of one of your pieces that can move, you must move that piece.
 
 Pieces designed by Ella Huston. © 2026 Jonathan Huston.
 

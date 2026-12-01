@@ -12,13 +12,13 @@
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
   drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
   second-press, held-then-input-off, position-mid-drag, topple-twice, superseded,
-  highlights-off, highlights-off-repress.
+  highlights-off, highlights-off-repress, touch-move.
 
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
   does not include them): app, app-promotion, app-mate, app-black, app-cvc,
   app-undo-while-thinking, app-resize, app-relaunch, app-captures, app-resync, app-huge-prefs,
-  app-highlights-off, app-quit
+  app-highlights-off, app-touch-move, app-quit
   (which runs a first app in a child JVM, app-quit-child). They snapshot the whole
   window to <out-dir>/<scenario>[-<moment>].png."
   (:require [clechecs.game :as game]
@@ -155,8 +155,9 @@
 (defn- static [setup] {:static? true :steps [setup]})
 
 (def scenarios
-  "scenario -> {:size [w h] :fen :input :targets {sq #{sq}} :respond (fn [ctx from to])
-  :steps [...]}; the steps run once the board is on screen."
+  "scenario -> {:size [w h] :fen :input :targets {sq #{sq}} or (fn [ctx from] -> #{sq})
+  :respond (fn [ctx from to]) :on-touch (fn [ctx sq]) :steps [...]}; the steps run
+  once the board is on screen. on-touch calls are logged only when :on-touch is given."
   {"board" (static (fn [_]))
    "board-flipped" (static (fn [{:keys [c]}] (board3d/set-flipped! c true)))
    "board-low" (static (fn [{:keys [c]}] (set-view! c :pitch geo/min-pitch)))
@@ -386,7 +387,51 @@
             [:wait 400] [:snap "selected"]
             (fn [{:keys [c] :as ctx}] (log! ctx "re-press settled: e2" (offset c "e2")))
             (click "d5" 0.0) [:wait 400] [:snap "deselected"]
-            (fn [{:keys [c] :as ctx}] (log! ctx "deselected: selected" (sq-name (:selected @(:state c))) "| e2" (offset c "e2")))]}})
+            (fn [{:keys [c] :as ctx}] (log! ctx "deselected: selected" (sq-name (:selected @(:state c))) "| e2" (offset c "e2")))]}
+
+   "touch-move"
+   ;; the scenario plays the shell with Touch-Move on: the first piece taken hold
+   ;; of is locked, and from then on every other piece has no targets
+   (let [legal {"e2" #{"e3" "e4"} "g1" #{"f3" "h3"}}
+         selected (fn [c] (sq-name (:selected @(:state c))))
+         locked (fn [c] (sq-name (get-in @(:state c) [:lock :sq])))]
+     {:targets (fn [{:keys [touched]} from]
+                 (if (and @touched (not= from @touched)) #{} (set (map sq (legal (sq-name from))))))
+      :on-touch (fn [{:keys [c touched]} s]
+                  (when-not @touched (reset! touched s) (board3d/lock-selection! c s)))
+      :respond (fn [{:keys [c touched] :as ctx} from to]
+                 (if to
+                   (do (reset! touched nil)
+                       (board3d/lock-selection! c nil)
+                       (animate ctx {:from from :to to}))
+                   (board3d/snap-back! c)))
+      :steps [(click "e2") [:wait 200] [:snap "touched"]
+              (fn [{:keys [c] :as ctx}]
+                (log! ctx "clicked e2: on-touch calls" @(:touches ctx) "| selected" (selected c) "| locked" (locked c)
+                      "| marks shown:" (marks-shown c)))
+              (click "g1")
+              (fn [{:keys [c] :as ctx}]
+                (log! ctx "pressed g1: targets returned" (pr-str (mapv sq-name (sort @(:last-targets ctx))))
+                      "for" (sq-name @(:last-asked ctx)) "| on-touch calls" @(:touches ctx)
+                      "| selected" (selected c) "| marks shown:" (marks-shown c)))
+              (fn [{:keys [c] :as ctx}]
+                (let [[x y] (at c "d5" 0.0) y0 (yaw c)]
+                  (board3d/pointer-press! c x y)
+                  (board3d/pointer-drag! c (+ x 40.0) y)
+                  (board3d/pointer-release! c (+ x 40.0) y)
+                  (log! ctx "pressed and dragged on empty d5: camera yaw" (format "%.1f -> %.1f" y0 (yaw c))
+                        "| selected" (selected c) "| locked" (locked c) "| marks shown:" (marks-shown c))
+                  (set-view! c :yaw y0)))
+              (press "e2") (drag-to "e2" "e5") (drop-on "e5")
+              [:wait 400] [:snap "dropped"]
+              (fn [{:keys [c] :as ctx}]
+                (log! ctx "dropped on e5: on-touch calls" @(:touches ctx) "| selected" (selected c) "| locked" (locked c)
+                      "| e2" (offset c "e2") "| marks shown:" (marks-shown c)))
+              (click "e4" 0.0) [:wait 500] [:snap "moved"]
+              (fn [{:keys [c] :as ctx}]
+                (log! ctx "clicked e4: pieces on e2 e4" (mapv #(:piece (entry c %)) ["e2" "e4"])
+                      "| selected" (selected c) "| locked" (locked c) "| marks shown:" (marks-shown c)
+                      "| on-finished calls" @(:finished ctx)))]})})
 
 ;; ---------------------------------------------------------------- driver
 
@@ -429,7 +474,7 @@
 (defn- run-scenario!
   "Show the scenario's board, run its steps, print its log, close it, then (done)."
   [scenario out done]
-  (let [{:keys [size fen input targets respond steps static?] :or {size [1180 860] input #{:white}}} (scenarios scenario)
+  (let [{:keys [size fen input targets respond on-touch steps static?] :or {size [1180 860] input #{:white}}} (scenarios scenario)
         [w h] size
         log (atom [])
         ctx-ref (atom nil)
@@ -438,10 +483,23 @@
                                       (let [ctx @ctx-ref]
                                         (log! ctx "on-move" (sq-name from) (sq-name to))
                                         (when respond (respond ctx from to))))
+                           :on-touch (fn [s]
+                                       (let [ctx @ctx-ref]
+                                         (swap! (:touches ctx) inc)
+                                         (when on-touch
+                                           (log! ctx "on-touch" (sq-name s))
+                                           (on-touch ctx s))))
                            :targets (fn [from]
                                       (swap! targets-asked inc)
-                                      (set (map sq (get targets (sq-name from)))))})
-        ctx {:c c :log log :finished (atom 0) :out out}
+                                      (let [ctx @ctx-ref
+                                            ts (if (fn? targets)
+                                                 (targets ctx from)
+                                                 (set (map sq (get targets (sq-name from)))))]
+                                        (reset! (:last-asked ctx) from)
+                                        (reset! (:last-targets ctx) ts)
+                                        ts))})
+        ctx {:c c :log log :finished (atom 0) :out out
+             :touches (atom 0) :touched (atom nil) :last-asked (atom nil) :last-targets (atom nil)}
         stage (Stage.)
         out-file (fn [moment]
                    (cond
@@ -598,6 +656,43 @@
                                             "| marks shown:" (marks-shown c)))
             [:wait 1200]
             (fn [ctx] (log! ctx "prefs file:" (file-text (:prefs-file ctx))))]}
+
+   "app-touch-move"
+   (let [touched (fn [ctx] (sq-name (:touched (logic-state ctx))))
+         report (fn [what] (fn [{:keys [c] :as ctx}]
+                             (log! ctx what "-> touched" (touched ctx) "| board selected" (sq-name (:selected @(:state c)))
+                                   "| locked" (sq-name (get-in @(:state c) [:lock :sq])) "| moves" (moves-played ctx))))]
+     {:steps [(dispatching {:type :set-touch-move :on? true})
+              (fn [ctx] (log! ctx "toggles:" (pr-str (logic/toggles (logic-state ctx)))))
+              (report "Touch-Move on")
+              (click "e2") [:wait 200] [:snap "touched"]
+              (report "clicked e2")
+              (fn [{:keys [c] :as ctx}] (log! ctx "marks shown:" (marks-shown c)))
+              (click "g1")
+              (report "clicked g1")
+              (press "g1") (drag-to "g1" "f3") (drop-on "f3")
+              (report "dragged g1 to f3")
+              (click "e4" 0.0)
+              [:until "the move" #(= 1 (moves-played %)) 2000]
+              (report "clicked e4")
+              [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
+              (dispatching {:type :new-game})
+              (dispatching {:type :set-highlights :on? false})
+              [:until "the new game" idle? 3000]
+              (report "new game, highlights off")
+              (click "e2") [:wait 300] [:snap "raised"]
+              (report "clicked e2")
+              (fn [{:keys [c] :as ctx}] (log! ctx "e2" (offset c "e2") "| marks shown:" (marks-shown c)))
+              (click "g1")
+              (report "clicked g1")
+              (fn [{:keys [c] :as ctx}] (log! ctx "e2" (offset c "e2") "| g1" (offset c "g1")))
+              (press "e2") (drag-to "e2" "e4") (drop-on "e4")
+              [:until "the move" #(= 1 (moves-played %)) 2000]
+              (report "dragged e2 to e4")
+              [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
+              log-title-and-moves
+              [:wait 1200]
+              (fn [ctx] (log! ctx "prefs file:" (file-text (:prefs-file ctx))))]})
 
    "app-captures"
    {:steps [(fn [_] (app/dispatch! {:type :new-game :mode :human-vs-human}))

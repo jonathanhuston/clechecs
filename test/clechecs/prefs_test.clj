@@ -47,3 +47,9 @@
     (is (true? (:highlights? (prefs/load-prefs f))))
     (spit f "{:highlights? false}")
     (is (false? (:highlights? (prefs/load-prefs f))))))
+
+(deftest touch-move-preference
+  (is (false? (:touch-move? prefs/defaults)))
+  (let [f (java.io.File/createTempFile "prefs" ".edn")]
+    (spit f "{:touch-move? 1}") (is (false? (:touch-move? (prefs/load-prefs f))))
+    (spit f "{:touch-move? true}") (is (true? (:touch-move? (prefs/load-prefs f))))))

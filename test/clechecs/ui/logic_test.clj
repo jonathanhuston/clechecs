@@ -420,8 +420,8 @@
 ;; beyond the brief
 (deftest highlights-toggle-edges
   (testing "the toggle's value is reported for the menu's check mark"
-    (is (= {:highlights? true} (l/toggles s0)))
-    (is (= {:highlights? false} (l/toggles (first (run s0 {:type :set-highlights :on? false}))))))
+    (is (= {:highlights? true :touch-move? false} (l/toggles s0)))
+    (is (= {:highlights? false :touch-move? false} (l/toggles (first (run s0 {:type :set-highlights :on? false}))))))
   (testing "a value that is not a boolean changes nothing"
     (is (= [s0 []] (l/step s0 {:type :set-highlights :on? nil})))
     (is (= [s0 []] (l/step s0 {:type :set-highlights :on? "no"}))))
@@ -453,3 +453,99 @@
         [_ {:keys [search-id]}] (first (fx-of fx :think))]
     (is (= [[:alert "The computer couldn't find a move. Start a new game to continue."]]
            (second (run s {:type :engine-failed :search-id search-id}))))))
+
+(deftest touch-move
+  (testing "off by default: touching obliges nothing"
+    (is (= [hvh []] (l/step hvh {:type :piece-touched :sq 12})))
+    (is (= [hvh []] (l/step hvh {:type :set-touch-move :on? false}))))
+  (let [[tm fx] (run hvh {:type :set-touch-move :on? true})]
+    (is (= [[:save-prefs (:prefs tm)]] fx)) (is (:touch-move? (l/toggles tm)))
+    (testing "a piece that cannot move does not become touched"
+      (is (= [tm []] (l/step tm {:type :piece-touched :sq 0}))))          ; the a1 rook
+    (testing "an opponent's piece does not become touched"
+      (is (= [tm []] (l/step tm {:type :piece-touched :sq 52}))))
+    (let [[t fx] (run tm {:type :piece-touched :sq 12})]
+      (is (= 12 (:touched t))) (is (= [[:lock-selection 12]] fx))
+      (is (= [t []] (l/step t {:type :piece-touched :sq 6})) "already holding one")
+      (is (= #{20 28} (l/targets t 12))) (is (= #{} (l/targets t 6)))
+      (is (= [t [[:snap-back]]] (l/step t {:type :board-move :from 12 :to nil})))
+      (is (= [t [[:snap-back]]] (l/step t {:type :board-move :from 12 :to 36})))
+      (is (= [t [[:snap-back]]] (l/step t {:type :board-move :from 6 :to 21})))
+      (testing "moving it ends the obligation"
+        (let [[m fx] (run t {:type :board-move :from 12 :to 28})]
+          (is (nil? (:touched m))) (is (= 1 (count (:moves (:game m)))))
+          (is (= [:lock-selection nil] (first fx))) (is (= 1 (count (fx-of fx :animate))))))
+      (testing "whatever replaces the position ends it"
+        (doseq [e [{:type :new-game :mode :human-vs-human}
+                   {:type :paste-fen :text "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1"}
+                   {:type :open-pgn :text "1. d4 d5 *"}]]
+          (let [[r fx] (run t e)]
+            (is (nil? (:touched r)) (str e)) (is (= [[:lock-selection nil]] (fx-of fx :lock-selection))))))
+      (testing "switching it off ends it"
+        (let [[r fx] (run t {:type :set-touch-move :on? false})]
+          (is (nil? (:touched r))) (is (= [:lock-selection nil] (first fx)))))))
+  (testing "undo ends it"
+    (let [[tm] (run hvh {:type :set-touch-move :on? true} {:type :board-move :from 12 :to 28} {:type :animation-done}
+                    {:type :piece-touched :sq 52})
+          [r fx] (run tm {:type :undo})]
+      (is (= 52 (:touched tm))) (is (nil? (:touched r)))
+      (is (= [[:lock-selection nil]] (fx-of fx :lock-selection)))))
+  (testing "a cancelled promotion leaves the pawn touched and able to promote"
+    (let [promo (-> hvh (assoc :game (g/new-game {:players {:white :human :black :human}
+                                                  :start (p/parse-fen "4k3/P7/8/8/8/8/8/4K3 w - - 0 1")})))
+          [t] (run promo {:type :set-touch-move :on? true} {:type :piece-touched :sq 48}
+                   {:type :board-move :from 48 :to 56} {:type :promotion-cancelled})]
+      (is (= 48 (:touched t))) (is (nil? (:pending-promotion t)))
+      (let [[d] (run t {:type :board-move :from 48 :to 56} {:type :promotion-chosen :piece :q})]
+        (is (nil? (:touched d))) (is (= :wQ (get-in (g/position (:game d)) [:board 56]))))))
+  (testing "against the computer it binds only the human"
+    (let [[t] (run s0 {:type :set-touch-move :on? true} {:type :piece-touched :sq 12})
+          [m] (run t {:type :board-move :from 12 :to 28} {:type :animation-done})]
+      (is (= 12 (:touched t))) (is (nil? (:touched m))) (is (:thinking? m))
+      (is (= [m []] (l/step m {:type :piece-touched :sq 6})) "not while the computer is to move")))
+  (testing "with highlights off as well, the piece can still be moved"
+    (let [[t] (run hvh {:type :set-highlights :on? false} {:type :set-touch-move :on? true} {:type :piece-touched :sq 12})
+          [m fx] (run t {:type :board-move :from 12 :to 28})]
+      (is (= #{20 28} (l/targets t 12))) (is (= 1 (count (fx-of fx :animate)))))))
+
+;; beyond the brief
+(deftest touch-move-edges
+  (let [[tm] (run hvh {:type :set-touch-move :on? true})
+        [t] (run tm {:type :piece-touched :sq 12})]
+    (testing "the toggle's value is reported, and read from saved prefs"
+      (is (= {:highlights? true :touch-move? false} (l/toggles hvh)))
+      (is (= {:highlights? true :touch-move? true} (l/toggles tm)))
+      (is (true? (:touch-move? (l/toggles (l/init (assoc prefs/defaults :touch-move? true))))))
+      (is (= [t []] (l/step t {:type :set-touch-move :on? true})) "no change, no effects"))
+    (testing "a value that is not a boolean changes nothing"
+      (is (= [hvh []] (l/step hvh {:type :set-touch-move :on? nil})))
+      (is (= [tm []] (l/step tm {:type :set-touch-move :on? "no"}))))
+    (testing "switching it off with nothing touched only saves"
+      (let [[off fx] (run tm {:type :set-touch-move :on? false})]
+        (is (= [[:save-prefs (:prefs off)]] fx)) (is (false? (get-in off [:prefs :touch-move?])))))
+    (testing "nothing is touched while a move animates, a promotion is asked, or the game is over"
+      (let [[animating] (run tm e2e4)]
+        (is (= [animating []] (l/step animating {:type :piece-touched :sq 52}))))
+      (let [[asking] (run (assoc tm :game (g/new-game {:players {:white :human :black :human}
+                                                      :start (p/parse-fen "4k3/P7/8/8/8/8/8/4K3 w - - 0 1")}))
+                          {:type :board-move :from 48 :to 56})]
+        (is (= [asking []] (l/step asking {:type :piece-touched :sq 4}))))
+      (let [[mate] (moves tm "f2f3" "e7e5" "g2g4" "d8h4")]
+        (is (= [mate []] (l/step mate {:type :piece-touched :sq 12})))))
+    (testing "an empty square or a bad value is not touched"
+      (is (= [tm []] (l/step tm {:type :piece-touched :sq 28})))
+      (is (= [tm []] (l/step tm {:type :piece-touched :sq nil}))))
+    (testing "a move to a target from the touched square, with a hint search out, still releases the lock"
+      (let [[h] (run tm {:type :hint})
+            [th] (run h {:type :piece-touched :sq 12})
+            [m fx] (run th e2e4)]
+        (is (= 12 (:touched th)))
+        (is (= [:cancel-search :lock-selection :animate] (take 3 (map first fx))))
+        (is (nil? (:touched m)))))
+    (testing "resync puts the lock back after the position"
+      (let [[r fx] (l/resync t)
+            kinds (mapv first fx)]
+        (is (= 12 (:touched r)))
+        (is (= [[:lock-selection 12]] (fx-of fx :lock-selection)))
+        (is (< (.indexOf kinds :show-position) (.indexOf kinds :lock-selection))))
+      (is (empty? (fx-of (second (l/resync tm)) :lock-selection))))))

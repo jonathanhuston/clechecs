@@ -5,7 +5,7 @@
 
   Threading: every function in this namespace must be called on the JavaFX
   application thread, including `create`, and every callback it makes (on-move,
-  targets, on-finished) is made on that thread.
+  on-touch, targets, on-finished) is made on that thread.
 
   Board space is the one in `clechecs.ui.geometry`: squares 1.0 wide in the XZ
   plane at y = 0, centred on the origin, up is negative y, file a..h along +x,
@@ -19,6 +19,8 @@
   With set-show-targets! off the targets still decide what may be picked up and
   where it may go, but are never marked; a piece selected by a click is raised
   a little instead, so it reads as in hand.
+  It reports each time the user takes hold of a piece (`:on-touch`), and can be
+  told to keep one piece as the selection (lock-selection!), for Touch-Move.
 
   Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev, :test
   and :run aliases and the packaged app pass it, and `clechecs.main` sets it
@@ -487,6 +489,7 @@
 ;;   :input       the sides whose pieces may be picked up
 ;;   :selected    the square of the selected (or dragged) piece, or nil
 ;;   :targets     its legal targets
+;;   :lock        {:sq :targets} of the piece locked as the selection (lock-selection!), or nil
 ;;   :show-targets? whether targets are marked (else a clicked selection is raised)
 ;;   :raised      the square of the piece raised as the selection, or nil
 ;;   :highlights  as last given to set-highlights!
@@ -547,18 +550,28 @@
       (when raised (ease-height! c raised 0.0))
       (when want (ease-height! c want (- raise))))))
 
-(defn- deselect! [c]
-  (swap! (:state c) assoc :selected nil :targets #{})
+(defn- deselect!
+  "Drop the selection. A piece locked as the selection stays it, unless it is
+  held where it was let go, awaiting the shell."
+  [c]
+  (swap! (:state c) (fn [{:keys [lock held] :as st}]
+                      (if (and lock (not= held (:sq lock)))
+                        (assoc st :selected (:sq lock) :targets (:targets lock))
+                        (assoc st :selected nil :targets #{}))))
   (refresh-marks! c))
 
 (defn- cancel-pick!
-  "Drop any selection, drag or held piece: lifted pieces glide home."
+  "Drop any selection, drag or held piece: lifted pieces glide home. A locked
+  piece glides home too, and stays the selection."
   [c]
-  (let [{:keys [press held selected]} @(:state c)
-        lifted (remove nil? [held (when (:dragging? press) selected)])]
+  (let [{:keys [press held selected lock]} @(:state c)
+        lifted (remove nil? [held (when (:dragging? press) selected)])
+        locked (:sq lock)]
     (swap! (:state c) assoc :press (when (= :orbit (:mode press)) press) :held nil)
+    ;; before it is selected again, so that a raise (targets hidden) takes over the glide
+    (when (some #{locked} lifted) (glide-home! c locked))
     (deselect! c)
-    (doseq [sq lifted] (glide-home! c sq))))
+    (doseq [sq lifted :when (not= sq locked)] (glide-home! c sq))))
 
 ;; ---------------------------------------------------------------- pointer
 
@@ -587,9 +600,10 @@
 
 (defn pointer-press!
   "The pointer went down at node-local pixel (x, y). Selects a piece of a side
-  that has input (lighting its targets), moves the selected piece to a pressed
-  target, or else deselects and starts orbiting the camera (stopping any camera
-  swing). Ignored while an earlier press has not been released."
+  that has input (lighting its targets, and calling on-touch if it was not the
+  selection already), moves the selected piece to a pressed target, or else
+  deselects and starts orbiting the camera (stopping any camera swing). Ignored
+  while an earlier press has not been released."
   [c x y]
   (when-not (:press @(:state c))
     (press! c x y)))
@@ -605,13 +619,18 @@
       own?
       (let [targets (set ((:targets opts) hit))]
         (if (seq targets)
-          (do (swap! state assoc :selected hit :targets targets
-                     :press {:mode :piece :sq hit :x x :y y :was-selected? (= hit (:selected st))})
-              (refresh-marks! c))
+          (let [touched? (not= hit (:selected st))]
+            (swap! state assoc :selected hit :targets targets
+                   :press {:mode :piece :sq hit :x x :y y :was-selected? (not touched?)})
+            (refresh-marks! c)
+            ;; last: the shell may answer at once (lock-selection!)
+            (when-let [on-touch (and touched? (:on-touch opts))] (on-touch hit)))
           (do (swap! state assoc :press {:mode :none})
               (deselect! c))))
 
-      (and (:selected st) (contains? (:targets st) hit))
+      ;; (a selection only outlives its side's input when it is locked)
+      (and (:selected st) (contains? (:targets st) hit)
+           (piece-input? st (side (get-in st [:entries (:selected st) :piece]))))
       (let [from (:selected st)]
         ;; a raised piece stays up, held for the shell's answer like a dropped one
         (swap! state assoc :press {:mode :none} :raised nil
@@ -717,7 +736,10 @@
   :on-move (fn [from to]) - the user tried to move the piece on `from` to `to`;
     to is nil when it was dropped anywhere but one of its targets.
   :targets (fn [from] -> #{sq}) - the legal targets of the piece on `from`,
-    asked when it is pressed; an empty set means it cannot be picked up."
+    asked when it is pressed; an empty set means it cannot be picked up.
+  :on-touch (fn [sq]) - optional: a press took hold of the piece on `sq` (it
+    has targets and was not the selection already), whether it becomes a
+    click-selection or a drag. Called last, so it may call lock-selection!."
   [opts]
   (let [{dyaw :yaw dpitch :pitch ddist :distance} geo/default-view
         yaw (SimpleDoubleProperty. (double dyaw))
@@ -760,7 +782,7 @@
            :pieces pieces :blobs blobs :mark-views (marks-node marks) :yaw-rotate yaw-rotate
            :yaw yaw :pitch pitch :distance distance
            :flipped (atom false) :anim (atom nil)
-           :state (atom {:entries {} :spare [] :input #{} :selected nil :targets #{}
+           :state (atom {:entries {} :spare [] :input #{} :selected nil :targets #{} :lock nil
                          :show-targets? true :raised nil :highlights {} :press nil :held nil :move nil
                          :glides {} :topples {} :toppled #{}})}]
     (.bind (.angleProperty yaw-rotate) yaw)
@@ -795,8 +817,9 @@
   "Show the pieces of `board`: a 64-vector, a1 = 0 ... h8 = 63, each nil or a piece
   keyword such as :wP. Stops any piece animation at once (its on-finished is never
   called), stands fallen kings up, drops any selection, drag or held piece, and
-  puts every piece on its square. Highlights are left as they are. Piece nodes are
-  reused, those already showing the right piece on the right square first."
+  puts every piece on its square. Highlights are left as they are; a locked
+  selection is released. Piece nodes are reused, those already showing the
+  right piece on the right square first."
   [c board]
   (stop-motion! c)
   (let [{:keys [state]} c
@@ -816,15 +839,17 @@
       (place! e (home sq)))
     (run! hide! spare')
     (swap! state assoc :entries entries' :spare spare'
-           :selected nil :targets #{} :held nil
+           :selected nil :targets #{} :held nil :lock nil
            :press (let [p (:press @state)] (when (= :orbit (:mode p)) p)))
     (refresh-marks! c)))
 
 (defn set-input!
   "Let the pieces of `sides` (a set of :white/:black) be picked up; #{} turns piece
   input off. A selection or drag of a piece whose side loses input is cancelled
-  (the piece glides home). A piece already dropped and reported with on-move is
-  left where it is, for the shell's answer. Camera orbit and zoom always work."
+  (the piece glides home), except that a locked selection stays selected (only
+  lock-selection! nil releases it). A piece already dropped and reported with
+  on-move is left where it is, for the shell's answer. Camera orbit and zoom
+  always work."
   [c sides]
   (let [{:keys [state]} c
         sides (set sides)
@@ -847,9 +872,39 @@
   (refresh-marks! c))
 
 (defn snap-back!
-  "Glide a dragged or dropped piece home (about 150 ms) and drop any selection."
+  "Glide a dragged or dropped piece home (about 150 ms) and drop any selection;
+  a locked piece stays the selection."
   [c]
   (cancel-pick! c))
+
+(defn lock-selection!
+  "With a square: the piece on it becomes the selection and stays it (Touch-Move)
+  until released. Presses elsewhere do not deselect it, a drop on a non-target
+  and snap-back! leave it selected, and set-input! does not release it. It is
+  shown in hand like any selection: its targets marked, or, with targets not
+  shown, raised. A move to one of its targets is reported with on-move as usual.
+  With nil: release the lock; a piece merely selected (not dragged or dropped)
+  stops being the selection. set-position! and animate-move! of that piece also
+  release it. Locking an empty square or the square already locked does nothing."
+  [c sq]
+  (let [{:keys [state opts]} c
+        {:keys [lock selected entries]} @state
+        locked (:sq lock)]
+    (cond
+      (nil? sq)
+      (when locked
+        (swap! state assoc :lock nil)
+        (let [{:keys [selected press held]} @state]
+          (when (and (= selected locked) (not= held locked) (not (:dragging? press)))
+            (deselect! c))))
+
+      (or (= sq locked) (nil? (entries sq))) nil
+
+      :else
+      (let [targets (if (= sq selected) (:targets @state) (set ((:targets opts) sq)))]
+        (when (and selected (not= sq selected)) (cancel-pick! c))
+        (swap! state assoc :lock {:sq sq :targets targets} :selected sq :targets targets)
+        (refresh-marks! c)))))
 
 (defn animate-move!
   "Play a move: {:from :to :captured-sq :rook {:from :to} :promo piece}. The piece
@@ -866,8 +921,12 @@
   running move is completed at once and its on-finished is delivered later
   (Platform/runLater), after the new move has started, never from inside this call."
   [c {:keys [from to captured-sq rook promo]} on-finished]
-  (let [{:keys [state]} c]
+  (let [{:keys [state]} c
+        locked (get-in @state [:lock :sq])]
     (when-let [finish (:finish (:move @state))] (finish :superseded))
+    ;; a locked piece that moves, or is captured or displaced, is released
+    (when (and locked (contains? (set [from to captured-sq (:from rook)]) locked))
+      (swap! state assoc :lock nil))
     (let [{:keys [held press selected]} @state
           dragged (when (:dragging? press) selected)]
       ;; a different piece lifted by the user goes home; the mover keeps its place

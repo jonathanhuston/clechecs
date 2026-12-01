@@ -4,13 +4,20 @@
   events in and carries the effects out, in order.
 
   State: :game :mode :search-id :thinking? :animating? :pending-promotion
-  :hint :hinting? :flipped? :prefs. :hinting? is true while a hint search is
-  out; :search-id counts every search issued or invalidated, and replies
-  carrying any other id are dropped.
+  :hint :hinting? :flipped? :prefs, and :touched (absent or nil until a piece
+  is touched). :hinting? is true while a hint search is out; :search-id counts
+  every search issued or invalidated, and replies carrying any other id are
+  dropped.
 
   With [:prefs :highlights?] false the board is plain: every [:highlights …]
   carries nothing, Hint is unavailable, and the board is told not to mark legal
-  targets ([:show-targets false])."
+  targets ([:show-targets false]).
+
+  With [:prefs :touch-move?] true, the first piece of the side to move that the
+  player takes hold of (:piece-touched), if it has a legal move, becomes
+  :touched: it is the only piece that may move, and the board keeps it in hand
+  ([:lock-selection sq]) until it moves or the position is replaced
+  ([:lock-selection nil])."
   (:require [clojure.string :as str]
             [clechecs.engine :as engine]
             [clechecs.engine.levels :as levels]
@@ -60,6 +67,7 @@
     (first (keep-indexed #(when (= king %2) %1) (:board pos)))))
 
 (defn- highlights-on? [s] (not (false? (get-in s [:prefs :highlights?]))))
+(defn- touch-move-on? [s] (true? (get-in s [:prefs :touch-move?])))
 
 (defn- computers-only? [s]
   (every? #{:computer} (vals (get-in s [:game :players]))))
@@ -127,13 +135,21 @@
                            :draw #{:white :black})])]
     sf))
 
+(defn- release-touch
+  "End a Touch-Move obligation, if there is one, and free the board's selection."
+  [[s fx :as sf]]
+  (if (:touched s)
+    [(assoc s :touched nil) (conj fx [:lock-selection nil])]
+    sf))
+
 (defn- show-game
-  "Replace the game outright: cancel any search, show the board, topple the
-  kings of a finished game, and let the computer think if it is to move. With
-  highlights off it also tells the board so ([:show-targets false]); the board
-  starts out showing targets, so with them on there is nothing to say."
+  "Replace the game outright: cancel any search, end any Touch-Move obligation,
+  show the board, topple the kings of a finished game, and let the computer
+  think if it is to move. With highlights off it also tells the board so
+  ([:show-targets false]); the board starts out showing targets, so with them
+  on there is nothing to say."
   [sf game]
-  (let [[s fx] (cancel-pending sf)]
+  (let [[s fx] (release-touch (cancel-pending sf))]
     (-> [(assoc s :game game :thinking? false :animating? false
                 :pending-promotion nil :hint nil :hinting? false)
          (cond-> fx
@@ -152,7 +168,7 @@
 
 (defn- accept-human [s move]
   (if (g/play (:game s) move)
-    (play-move (cancel-pending [s []]) move)
+    (play-move (release-touch (cancel-pending [s []])) move)
     [(assoc s :pending-promotion nil) [[:snap-back]]]))
 
 (defn- with-highlights
@@ -185,7 +201,8 @@
       [s []])))
 
 (defmethod handle :board-move [s {:keys [from to]}]
-  (if (or (busy? s) (over? s) (not (human-to-move? s)) (not (int? from)) (not (int? to)))
+  (if (or (busy? s) (over? s) (not (human-to-move? s)) (not (int? from)) (not (int? to))
+          (and (:touched s) (not= from (:touched s))))
     [s [[:snap-back]]]
     (let [ms (filter #(and (= from (:from %)) (= to (:to %)))
                      (engine/legal-moves (g/position (:game s))))]
@@ -266,6 +283,19 @@
           s' (-> unhinted (assoc-in [:prefs :highlights?] on?) (assoc :hint nil))]
       [s' (conj fx [:show-targets on?] [:highlights (highlights s')] [:save-prefs (:prefs s')])])))
 
+(defmethod handle :set-touch-move [s {:keys [on?]}]
+  (if (or (not (boolean? on?)) (= on? (touch-move-on? s)))
+    [s []]
+    (let [[s' fx] (release-touch [(assoc-in s [:prefs :touch-move?] on?) []])]
+      [s' (conj fx [:save-prefs (:prefs s')])])))
+
+(declare targets)
+
+(defmethod handle :piece-touched [s {:keys [sq]}]
+  (if (and (touch-move-on? s) (nil? (:touched s)) (seq (targets s sq)))
+    [(assoc s :touched sq) [[:lock-selection sq]]]
+    [s []]))
+
 (defmethod handle :flip [s _]
   (let [b (not (:flipped? s))]
     [(assoc s :flipped? b) [[:set-flipped b]]]))
@@ -325,12 +355,14 @@
 (defn pgn-text [s date] (n/pgn (:game s) date))
 
 (defn targets
-  "Legal destination squares for the piece on from, when a human may move it now."
+  "Legal destination squares for the piece on from, when a human may move it
+  now. With a piece touched (Touch-Move), every other piece has none."
   [s from]
   (let [pos (g/position (:game s))
-        piece (when (int? from) (get (:board pos) from))]
+        piece (when (int? from) (get (:board pos) from))
+        touched (:touched s)]
     (if (and piece (= (:turn pos) (colour-of piece)) (human-to-move? s)
-             (not (over? s)) (not (busy? s)))
+             (not (over? s)) (not (busy? s)) (or (nil? touched) (= from touched)))
       (into #{} (comp (filter #(= from (:from %))) (map :to)) (engine/legal-moves pos))
       #{})))
 
@@ -353,9 +385,9 @@
      :level (boolean (some #{:computer} (vals (:players game))))}))
 
 (defn toggles
-  "The values of the menu's check items: {:highlights? boolean}."
+  "The values of the menu's check items: {:highlights? boolean :touch-move? boolean}."
   [s]
-  {:highlights? (highlights-on? s)})
+  {:highlights? (highlights-on? s) :touch-move? (touch-move-on? s)})
 
 (def ^:private san-cache
   "The SAN of the last game the move list was drawn for:
@@ -397,9 +429,12 @@
   "[state' effects] that put the board back in step with the game after
   something went wrong in the shell: any search or hint is dropped, a running
   animation or promotion choice is forgotten, the position, highlights, the
-  target-marking setting and fallen kings are shown again, and the computer is
-  asked if it is to move."
+  target-marking setting and fallen kings are shown again, a touched piece is
+  locked in hand again, and the computer is asked if it is to move."
   [s]
-  (let [[s' fx] (show-game [s []] (:game s))]
-    [s' (cond-> (conj fx [:highlights (highlights s')])
-          (highlights-on? s') (conj [:show-targets true]))]))
+  (let [touched (:touched s)
+        [s' fx] (show-game [(dissoc s :touched) []] (:game s))]
+    [(cond-> s' touched (assoc :touched touched))
+     (cond-> (conj fx [:highlights (highlights s')])
+       (highlights-on? s') (conj [:show-targets true])
+       touched (conj [:lock-selection touched]))]))

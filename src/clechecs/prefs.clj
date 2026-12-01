@@ -1,12 +1,12 @@
 (ns clechecs.prefs
-  "Saved preferences: level, mode, window size and whether the board shows
-  highlights, as EDN on disk."
+  "Saved preferences: level, mode, window size, whether the board shows
+  highlights and whether Touch-Move is on, as EDN on disk."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clechecs.engine.levels :as levels]))
 
 (def defaults {:level :novice :mode :white-vs-computer :window {:width 1180 :height 860}
-               :highlights? true})
+               :highlights? true :touch-move? false})
 
 (def ^:private modes #{:white-vs-computer :computer-vs-black :human-vs-human :computer-vs-computer})
 
@@ -23,7 +23,8 @@
   {:level #(when (levels/level %) %)
    :mode #(when (modes %) %)
    :window valid-window
-   :highlights? #(when (boolean? %) %)})
+   :highlights? #(when (boolean? %) %)
+   :touch-move? #(when (boolean? %) %)})
 
 (defn load-prefs
   "Defaults merged with every valid key the EDN file holds. Never throws:
