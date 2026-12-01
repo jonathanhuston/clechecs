@@ -76,3 +76,28 @@
                                                   :fierce "clechecs-search")]
     (is (finished? threads 500))
     (is (empty? @calls))))
+
+(deftest failing-search-passes-the-error-through
+  ;; final review B3
+  (let [old System/err pr (promise)]
+    (System/setErr (java.io.PrintStream. (java.io.ByteArrayOutputStream.)))
+    (try (levels/choose-async {:pos {:board nil :turn :white} :history [] :moves-uci nil} :terrible #(deliver pr %))
+         (let [r (deref pr 5000 nil)]
+           (is (= {:move nil :book? false} (dissoc r :error)))
+           (is (instance? Throwable (:error r))))
+         (finally (System/setErr old)))))
+
+(deftest one-legal-move-is-played-at-once
+  ;; final review B5: Fierce would otherwise think for its whole 4 s
+  (let [pos (p/parse-fen "7k/8/8/8/8/8/6q1/7K w - - 0 1")
+        caller (Thread/currentThread)
+        pr (promise)]
+    (is (= 1 (count (e/legal-moves pos))))
+    (let [t0 (System/nanoTime)]
+      (levels/choose-async {:pos pos :history [] :moves-uci nil} :fierce
+                           #(deliver pr [(Thread/currentThread) %]))
+      (let [[t r] (deref pr 5000 nil)
+            ms (/ (- (System/nanoTime) t0) 1e6)]
+        (is (< ms 200) (str ms " ms"))
+        (is (not= caller t))
+        (is (= {:move (first (e/legal-moves pos)) :book? false} r))))))

@@ -26,28 +26,42 @@
     (when-let [m (some-> (book/book-move moves-uci (java.util.Random.)) p/parse-uci)]
       (when (e/legal? pos m) m))))
 
+(defn- forced-move
+  "The only legal move of pos, or nil when there are none or several."
+  [pos]
+  (let [ms (e/legal-moves pos)]
+    (when (= 1 (count ms)) (first ms))))
+
 (defn choose-async
   "Choose the computer's move for request {:pos :history :moves-uci} at the
   level with id level-id. Calls callback with {:move move-map :book? bool} on a
   background thread, and returns a cancel function that stops the search and
-  prevents a not-yet-delivered callback. Throws ex-info {:type :unknown-level}
-  for an unknown level-id."
+  prevents a not-yet-delivered callback. A position with one legal move is
+  answered at once, without a search. If the search fails, the callback gets
+  {:move nil :book? false :error throwable}. Throws ex-info
+  {:type :unknown-level} for an unknown level-id."
   [{:keys [pos history] :as request} level-id callback]
   (let [lv (or (level level-id)
                (throw (ex-info "Unknown level" {:type :unknown-level :level-id level-id})))
         cancelled (atom false)
         deliver! (fn [result] (when-not @cancelled (callback result)))
-        book-move (when (:book? lv) (book-reply request))]
-    (if book-move
+        ;; a position the move generator cannot read fails in the search
+        ;; below, which reports it through the callback
+        forced (try (forced-move pos) (catch Throwable _ nil))
+        book-move (when (and (nil? forced) (:book? lv)) (book-reply request))
+        instant (cond forced {:move forced :book? false :thread "clechecs-forced"}
+                      book-move {:move book-move :book? true :thread "clechecs-book"})]
+    (if instant
       (do (doto (Thread. ^Runnable
                  (fn []
-                   (try (deliver! {:move book-move :book? true})
+                   (try (deliver! (dissoc instant :thread))
                         (catch Throwable t (.printStackTrace t))))
-                 "clechecs-book")
+                 ^String (:thread instant))
             (.setDaemon true)
             (.start))
           (fn [] (reset! cancelled true)))
       (let [opts (assoc (select-keys lv [:max-depth :time-ms :noise]) :history history)
             stop (e/search-async pos opts
-                                 (fn [r] (deliver! {:move (:move r) :book? false})))]
+                                 (fn [r] (deliver! (cond-> {:move (:move r) :book? false}
+                                                     (:error r) (assoc :error (:error r))))))]
         (fn [] (reset! cancelled true) (stop))))))

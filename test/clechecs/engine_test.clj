@@ -172,3 +172,33 @@
 (deftest validity-of-pawns-on-the-edge
   (is (not (e/valid-position? (pos "P3k3/8/8/8/8/8/8/4K3 w - - 0 1"))))
   (is (not (e/valid-position? (pos "4k3/8/8/8/8/8/8/p3K3 w - - 0 1")))))
+
+;; ---------------------------------------------------------------- failing searches (final review B3)
+
+(defn- with-quiet-err
+  "Call f with System/err captured; returns [f's result, text printed to it]."
+  [f]
+  (let [old System/err
+        buf (java.io.ByteArrayOutputStream.)]
+    (System/setErr (java.io.PrintStream. buf true))
+    (try [(f) (str buf)] (finally (System/setErr old)))))
+
+(deftest failing-search-reports-error
+  (let [[r err] (with-quiet-err
+                  #(let [p (promise)]
+                     (e/search-async {:board nil :turn :white} {:max-depth 2} (fn [r] (deliver p r)))
+                     (deref p 5000 ::none)))]
+    (is (map? r))
+    (is (nil? (:move r)))
+    (is (instance? Throwable (:error r)))
+    (is (seq err) "the stack trace is still printed")))
+
+(deftest cancelled-failing-search-delivers-nothing
+  (let [called (atom false)
+        _ (with-quiet-err
+                  #(with-redefs-fn {#'clechecs.engine/search*
+                                    (fn [& _] (Thread/sleep 300) (throw (ex-info "boom" {})))}
+                     (fn []
+                       (let [cancel (e/search-async p/start {} (fn [_] (reset! called true)))]
+                         (Thread/sleep 50) (cancel) (Thread/sleep 500)))))]
+    (is (false? @called))))

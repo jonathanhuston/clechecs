@@ -166,14 +166,18 @@
   AtomicBoolean in opts stops the search the same way. A cancel that races with
   completion may still let the callback run once, so callers must be prepared
   to discard a stale result. An exception in the search or the callback is
-  printed to stderr."
+  printed to stderr; when the search itself throws and was not cancelled, the
+  callback is then called with {:move nil :error throwable}."
   [pos opts callback]
   (let [own (AtomicBoolean.)
         ^AtomicBoolean given (:cancel opts)
         cancelled? (fn [] (or (.get own) (and given (.get given))))
         body (fn []
                (try
-                 (let [r (search* pos opts own)]
+                 (let [r (try (search* pos opts own)
+                              (catch Throwable t
+                                (.printStackTrace t)
+                                {:move nil :error t}))]
                    (when-not (cancelled?) (callback r)))
                  (catch Throwable t
                    (.printStackTrace t))))]
