@@ -1,14 +1,21 @@
 (ns clechecs.ui.board3d
   "The 3D board: a self-contained JavaFX component (plain interop, no cljfx) that
   shows the pieces as standing die-cut slabs on a board in a SubScene, with an
-  orbiting camera.
+  orbiting camera, and lets the user move them.
 
   Threading: every function in this namespace must be called on the JavaFX
-  application thread, including `create`.
+  application thread, including `create`, and every callback it makes (on-move,
+  targets, on-finished) is made on that thread.
 
   Board space is the one in `clechecs.ui.geometry`: squares 1.0 wide in the XZ
   plane at y = 0, centred on the origin, up is negative y, file a..h along +x,
   rank 1..8 along +z. At yaw 0 the camera stands on White's side (negative z).
+  The maths (camera rays, picking, motion paths, toppling) lives in geometry;
+  this namespace only wires it to JavaFX.
+
+  The component knows no chess. It is told which squares a pressed piece may go
+  to (`:targets`), reports what the user tried (`:on-move`), and moves pieces
+  only when told (animate-move!, snap-back!, set-position!, topple-kings!).
 
   Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev and :test
   aliases set it). JavaFX 27's default Metal pipeline on macOS does not depth-test
@@ -21,18 +28,21 @@
   (:require [clechecs.ui.cutout :as cutout]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io])
-  (:import (java.awt.image BufferedImage)
+  (:import (java.awt BasicStroke RenderingHints)
+           (java.awt.geom Ellipse2D$Double Rectangle2D$Double)
+           (java.awt.image BufferedImage)
            (javafx.animation Interpolator KeyFrame KeyValue Timeline)
            (javafx.beans.property DoubleProperty SimpleDoubleProperty)
            (javafx.beans.value ChangeListener)
            (javafx.event EventHandler)
+           (javafx.geometry Point2D)
            (javafx.scene AmbientLight Group Node PerspectiveCamera PointLight
                          SceneAntialiasing SnapshotParameters SubScene)
            (javafx.scene.image Image PixelFormat WritableImage)
            (javafx.scene.input MouseEvent ScrollEvent)
            (javafx.scene.layout Pane)
            (javafx.scene.paint Color PhongMaterial)
-           (javafx.scene.shape Box CullFace MeshView TriangleMesh)
+           (javafx.scene.shape CullFace MeshView TriangleMesh Box)
            (javafx.scene.transform Rotate Scale Translate)
            (javafx.util Duration)
            (javax.imageio ImageIO)))
@@ -93,8 +103,29 @@
 (def ^:private blob-lift
   "How far the shadow blob floats above the board, against depth fighting."
   0.004)
+(def ^:private mark-lift
+  "How far the square markings float above the board: under the blobs and pieces."
+  0.002)
 
 (def ^:private swing-ms 600.0)
+
+;; motion
+(def ^:private drag-threshold-px 4.0)
+(def ^:private lift
+  "How high a picked-up piece floats above the board."
+  0.35)
+(def ^:private slide-ms 220.0)
+(def ^:private slide-arc
+  "The hop of a piece moved from rest (a click or the computer's move), so it does
+  not slide through the pieces it passes."
+  0.2)
+(def ^:private rook-arc
+  "The castling rook's hop: high enough to clear the king it passes."
+  1.2)
+(def ^:private capture-ms 200.0)
+(def ^:private capture-rise 0.5)
+(def ^:private snap-back-ms 150.0)
+(def ^:private topple-ms 600.0)
 
 ;; ---------------------------------------------------------------- pieces
 
@@ -137,15 +168,17 @@
     (-> .getFaces (.setAll faces))))
 
 (def ^:private piece-parts
-  "(piece-parts :wN) -> {:face-mesh :face-material :wall-mesh :wall-material},
-  built once per kind of piece and shared by every piece of that kind."
+  "(piece-parts :wN) -> {:face-mesh :face-material :wall-mesh :wall-material
+  :outline :height}, built once per kind of piece and shared by every piece of
+  that kind. :outline is the slab's shape in its own plane in board units (base
+  at y = 0, up negative), for picking; :height is the slab's height."
   (memoize
    (fn [piece]
      (let [^BufferedImage img (cutout/piece-image piece)
-           {:keys [face wall]} (cutout/slab (cutout/outline img)
-                                            {:width (.getWidth img) :height (.getHeight img)
-                                             :scale (geo/piece-scale piece)
-                                             :thickness geo/slab-thickness})
+           w (.getWidth img) h (.getHeight img) s (geo/piece-scale piece)
+           outline (cutout/outline img)
+           {:keys [face wall]} (cutout/slab outline {:width w :height h :scale s
+                                                     :thickness geo/slab-thickness})
            wall-mesh (triangle-mesh wall)]
        ;; one smoothing group round the rim: soft shading along the outline
        (-> wall-mesh .getFaceSmoothingGroups (.setAll (int-array (quot (alength ^ints (:faces wall)) 6) 1)))
@@ -155,15 +188,9 @@
                          (.setSpecularColor (Color/gray 0.08)))
         :wall-mesh wall-mesh
         :wall-material (doto (PhongMaterial. (wall-colour (side piece)))
-                         (.setSpecularColor (Color/gray 0.25)))}))))
-
-(defn- piece-node
-  "A slab standing with its base centred at the origin, facing -z."
-  ^Node [piece]
-  (let [{:keys [face-mesh face-material wall-mesh wall-material]} (piece-parts piece)]
-    (Group. ^"[Ljavafx.scene.Node;"
-            (into-array Node [(doto (MeshView. face-mesh) (.setMaterial face-material) (.setCullFace CullFace/BACK))
-                              (doto (MeshView. wall-mesh) (.setMaterial wall-material) (.setCullFace CullFace/BACK))]))))
+                         (.setSpecularColor (Color/gray 0.25)))
+        :outline (mapv (fn [[px py]] [(* (- (double px) (/ w 2.0)) s) (* (- (double py) h) s)]) outline)
+        :height (* h s)}))))
 
 (def ^:private blob-material
   "A soft round shadow: black, its opacity falling smoothly to nothing at the rim."
@@ -180,19 +207,92 @@
         (.setDiffuseMap img)
         (.setSpecularColor Color/BLACK)))))
 
-(def ^:private blob-mesh
-  "A flat square in the XZ plane facing up (-y), side 2 * blob-radius."
-  (delay
-    (let [r (float blob-radius)]
-      (triangle-mesh {:points (float-array [(- r) 0 (- r), r 0 (- r), r 0 r, (- r) 0 r])
-                      :tex-coords (float-array [0 0, 1 0, 1 1, 0 1])
-                      :faces (int-array [0 0 1 1 2 2, 0 0 2 2 3 3])}))))
+(defn- flat-quad
+  "A flat square in the XZ plane facing up (-y), side 2r, centred on the origin."
+  ^TriangleMesh [r]
+  (let [r (float r)]
+    (triangle-mesh {:points (float-array [(- r) 0 (- r), r 0 (- r), r 0 r, (- r) 0 r])
+                    :tex-coords (float-array [0 0, 1 0, 1 1, 0 1])
+                    :faces (int-array [0 0 1 1 2 2, 0 0 2 2 3 3])})))
 
-(defn- blob-node ^Node [x z]
-  (doto (MeshView. @blob-mesh)
-    (.setMaterial @blob-material)
-    (.setCullFace CullFace/NONE)
-    (-> .getTransforms (.add (Translate. x (- blob-lift) z)))))
+(def ^:private blob-mesh (delay (flat-quad blob-radius)))
+
+;; A piece on the board is an entry: its JavaFX nodes and the transforms that pose
+;; them, kept for the life of the component and reused across set-position!.
+;; Node transforms: [pos yaw-rotate twist slide tip]; pos is where the base centre
+;; is (y = 0 on the board, negative when lifted); twist, slide and tip topple it.
+
+(defn- new-entry [{:keys [^Group pieces ^Group blobs yaw-rotate]}]
+  (let [pos (Translate.)
+        twist (Rotate. 0.0 Rotate/Y_AXIS)
+        slide (Translate.)
+        tip (Rotate. 0.0 0.0 0.0 (/ geo/slab-thickness 2.0) Rotate/X_AXIS)
+        face (doto (MeshView.) (.setCullFace CullFace/BACK))
+        wall (doto (MeshView.) (.setCullFace CullFace/BACK))
+        node (Group. ^"[Ljavafx.scene.Node;" (into-array Node [face wall]))
+        blob-pos (Translate.)
+        blob (doto (MeshView. @blob-mesh) (.setCullFace CullFace/NONE))]
+    (-> node .getTransforms (.setAll ^"[Ljavafx.scene.transform.Transform;"
+                                     (into-array javafx.scene.transform.Transform [pos yaw-rotate twist slide tip])))
+    (-> blob .getTransforms (.setAll ^"[Ljavafx.scene.transform.Transform;"
+                                     (into-array javafx.scene.transform.Transform [blob-pos])))
+    (.add (.getChildren pieces) node)
+    (.add (.getChildren blobs) blob)
+    {:node node :face face :wall wall :pos pos :twist twist :slide slide :tip tip :blob blob :blob-pos blob-pos}))
+
+(defn- dress!
+  "Make the entry show `piece`, upright, opaque and visible."
+  [{:keys [^Node node ^MeshView face ^MeshView wall ^MeshView blob ^Rotate twist ^Translate slide ^Rotate tip]} piece]
+  (let [{:keys [face-mesh face-material wall-mesh wall-material]} (piece-parts piece)]
+    (doto face (.setMesh face-mesh) (.setMaterial face-material))
+    (doto wall (.setMesh wall-mesh) (.setMaterial wall-material))
+    (.setMaterial blob @blob-material)
+    (.setAngle twist 0.0)
+    (.setZ slide 0.0)
+    (.setAngle tip 0.0)
+    (.setVisible node true)
+    (.setVisible blob true)))
+
+(defn- hide! [{:keys [^Node node ^Node blob]}]
+  (.setVisible node false)
+  (.setVisible blob false))
+
+(defn- position-of [{:keys [^Translate pos]}] [(.getX pos) (.getY pos) (.getZ pos)])
+(defn- blob-position-of [{:keys [^Translate blob-pos]}] [(.getX blob-pos) 0.0 (.getZ blob-pos)])
+
+(defn- place-blob! [{:keys [^Translate blob-pos ^Node blob]} x z]
+  (doto blob-pos (.setX (double x)) (.setY (- blob-lift)) (.setZ (double z))))
+
+(defn- place!
+  "Put the entry's base at [x y z], its shadow on the board below."
+  [{:keys [^Translate pos] :as e} [x y z]]
+  (doto pos (.setX (double x)) (.setY (double y)) (.setZ (double z)))
+  (place-blob! e x z))
+
+(defn- home [sq] (let [[x z] (geo/square-center sq)] [x 0.0 z]))
+
+(defn- fade!
+  "Show the entry at opacity a, through materials of its own (the shared ones are
+  restored by dress!)."
+  [{:keys [^MeshView face ^MeshView wall ^MeshView blob]} piece a]
+  (let [a (-> (double a) (max 0.0) (min 1.0))
+        {:keys [^PhongMaterial face-material ^PhongMaterial wall-material]} (piece-parts piece)
+        own (fn ^PhongMaterial [^MeshView v ^PhongMaterial shared]
+              (let [m (.getMaterial v)]
+                (if (identical? m shared)
+                  (let [copy (doto (PhongMaterial.)
+                               (.setDiffuseMap (.getDiffuseMap shared))
+                               (.setSpecularColor (.getSpecularColor shared)))]
+                    (.setMaterial v copy)
+                    copy)
+                  m)))
+        tint (fn [^Color c] (Color/color (.getRed c) (.getGreen c) (.getBlue c) a))]
+    (let [^PhongMaterial f (own face face-material)
+          ^PhongMaterial w (own wall wall-material)
+          ^PhongMaterial b (own blob @blob-material)]
+      (.setDiffuseColor f (tint (.getDiffuseColor face-material)))
+      (.setDiffuseColor w (tint (.getDiffuseColor wall-material)))
+      (.setDiffuseColor b (tint Color/WHITE)))))
 
 ;; ---------------------------------------------------------------- board
 
@@ -207,6 +307,110 @@
               (.setTranslateY (/ square-depth 2.0))
               (.setTranslateZ z))))))
 
+;; ---------------------------------------------------------------- square markings
+
+;; Each square has one flat quad, its texture drawn for the set of markings on it:
+;;   :target   a soft dot (a legal target that is empty)
+;;   :capture  an inset ring (a legal target with a piece on it)
+;;   :last     a soft light tint over the whole square (both squares of the last move)
+;;   :hint     a dashed light outline (both squares of the hint)
+;;   :check    a solid muted-red outline (the king's square) - the one accent colour
+
+(def ^:private mark-px 256)
+
+(defn- awt-colour ^java.awt.Color [r g b a]
+  (java.awt.Color. (int r) (int g) (int b) (int (Math/round (* 255.0 (double a))))))
+
+(def ^:private mark-material
+  (memoize
+   (fn [kinds]
+     (let [n mark-px
+           img (BufferedImage. n n BufferedImage/TYPE_INT_ARGB)
+           g (.createGraphics img)
+           frac (fn [f] (* (double f) n))]
+       (.setRenderingHint g RenderingHints/KEY_ANTIALIASING RenderingHints/VALUE_ANTIALIAS_ON)
+       (.setRenderingHint g RenderingHints/KEY_STROKE_CONTROL RenderingHints/VALUE_STROKE_PURE)
+       (when (kinds :last)
+         (.setColor g (awt-colour 255 255 255 0.24))
+         (.fill g (Rectangle2D$Double. 0.0 0.0 n n)))
+       (when (kinds :check)
+         (let [w (frac 0.07) i (+ (frac 0.03) (/ w 2.0))]
+           (.setColor g (awt-colour 200 70 60 0.25))
+           (.fill g (Rectangle2D$Double. 0.0 0.0 n n))
+           (.setStroke g (BasicStroke. (float w)))
+           (.setColor g (awt-colour 205 72 60 0.95))
+           (.draw g (Rectangle2D$Double. i i (- n i i) (- n i i)))))
+       (when (kinds :hint)
+         (let [w (frac 0.04) i (+ (frac 0.05) (/ w 2.0)) len (- n i i)
+               dash (float (/ len 7.0))]
+           (.setStroke g (BasicStroke. (float w) BasicStroke/CAP_BUTT BasicStroke/JOIN_MITER 10.0
+                                       (float-array [(* 0.6 dash) (* 0.4 dash)]) (float (* 0.3 dash))))
+           (.setColor g (awt-colour 255 255 255 0.9))
+           (.draw g (Rectangle2D$Double. i i len len))))
+       (when (kinds :target)
+         (let [r (frac 0.13)]
+           (.setColor g (awt-colour 255 255 255 0.6))
+           (.fill g (Ellipse2D$Double. (- (/ n 2.0) r) (- (/ n 2.0) r) (* 2 r) (* 2 r)))))
+       (when (kinds :capture)
+         (let [w (frac 0.055) r (- (frac 0.47) (/ w 2.0))]
+           (.setStroke g (BasicStroke. (float w)))
+           (.setColor g (awt-colour 255 255 255 0.6))
+           (.draw g (Ellipse2D$Double. (- (/ n 2.0) r) (- (/ n 2.0) r) (* 2 r) (* 2 r)))))
+       (.dispose g)
+       (let [^ints px (.getRGB img 0 0 n n nil 0 n)
+             tex (WritableImage. n n)]
+         (.setPixels (.getPixelWriter tex) 0 0 (int n) (int n) (PixelFormat/getIntArgbInstance) px 0 (int n))
+         (doto (PhongMaterial. Color/WHITE)
+           (.setDiffuseMap tex)
+           (.setSpecularColor Color/BLACK)))))))
+
+(defn- marks-node
+  "The 64 marking quads, hidden until something marks their square."
+  [^Group marks]
+  (let [mesh (flat-quad 0.5)
+        views (vec (for [sq (range 64) :let [[x z] (geo/square-center sq)]]
+                     (doto (MeshView. mesh)
+                       (.setCullFace CullFace/NONE)
+                       (.setVisible false)
+                       (.setTranslateX x)
+                       (.setTranslateY (- mark-lift))
+                       (.setTranslateZ z))))]
+    (.setAll (.getChildren marks) ^java.util.Collection views)
+    views))
+
+(defn- refresh-marks!
+  "Draw the highlights and the legal targets of the selected piece."
+  [{:keys [mark-views state]}]
+  (let [{:keys [highlights targets entries]} @state
+        {:keys [last-move check hint]} highlights
+        add (fn [m sq k] (if sq (update m sq (fnil conj #{}) k) m))
+        kinds (as-> {} m
+                (reduce #(add %1 %2 :last) m last-move)
+                (reduce #(add %1 %2 :hint) m hint)
+                (add m check :check)
+                (reduce #(add %1 %2 (if (entries %2) :capture :target)) m targets))]
+    (dotimes [sq 64]
+      (let [^MeshView v (nth mark-views sq)]
+        (if-let [k (kinds sq)]
+          (doto v (.setMaterial (mark-material k)) (.setVisible true))
+          (.setVisible v false))))))
+
+;; ---------------------------------------------------------------- timelines
+
+(defn- run-timeline!
+  "Play a timeline of `ms` milliseconds that calls (frame! fraction) every pulse
+  with fraction going linearly from 0 to 1, then (done!)."
+  ^Timeline [ms frame! done!]
+  (let [p (SimpleDoubleProperty. 0.0)
+        t (Timeline. ^"[Ljavafx.animation.KeyFrame;"
+                     (into-array KeyFrame [(KeyFrame. (Duration/millis ms) nil nil
+                                                      ^"[Ljavafx.animation.KeyValue;"
+                                                      (into-array KeyValue [(KeyValue. p 1.0 Interpolator/LINEAR)]))]))]
+    (.addListener p (reify ChangeListener (changed [_ _ _ v] (frame! (double v)))))
+    (.setOnFinished t (reify EventHandler (handle [_ _] (done!))))
+    (.play t)
+    t))
+
 ;; ---------------------------------------------------------------- camera
 
 (defn- fit-field-of-view!
@@ -216,67 +420,221 @@
   little so the corners stay in frame."
   [^PerspectiveCamera camera yaw pitch w h]
   (when (and (pos? w) (pos? h))
-    (let [aspect (/ (double w) (double h))
-          d (* lens (double (:distance geo/default-view)))
-          ya (Math/toRadians yaw) cy (Math/cos ya) sy (Math/sin ya)
-          pa (Math/toRadians pitch) cp (Math/cos pa) sp (Math/sin pa)
-          [lx ly lz] look-at
-          need (fn [[x y z]]
-                 ;; into the yaw frame, relative to the orbit point, then pitched
-                 (let [x (double x) y (double y) z (double z)
-                       xr (- (- (* cy x) (* sy z)) (double lx))
-                       yr (- y (double ly))
-                       zr (- (+ (* sy x) (* cy z)) (double lz))
-                       yc (- (* cp yr) (* sp zr))
-                       depth (+ (* sp yr) (* cp zr) d)]
-                   (max (Math/abs (/ yc depth)) (/ (Math/abs (/ xr depth)) aspect))))
-          t (* fit-margin (double (reduce max (map need frame-points))))]
-      (.setFieldOfView camera (Math/toDegrees (* 2.0 (Math/atan t)))))))
+    (.setFieldOfView camera (geo/fov-to-fit {:points frame-points :look-at look-at :yaw yaw :pitch pitch
+                                             :camera-distance (* lens (double (:distance geo/default-view)))
+                                             :aspect (/ (double w) (double h)) :margin fit-margin}))))
 
-(defn- shortest-target
-  "The angle equivalent to `to` (mod 360) nearest to `from`."
-  ^double [^double from ^double to]
-  (let [d (- (mod (+ (- to from) 180.0) 360.0) 180.0)]
-    (+ from d)))
-
-(defn- stop-animation! [{:keys [anim]}]
+(defn- stop-view-animation! [{:keys [anim]}]
   (when-let [^Timeline t @anim] (.stop t))
   (reset! anim nil))
+
+(defn- normalize-yaw! [{:keys [^DoubleProperty yaw]}]
+  (.set yaw (geo/normalize-angle (.get yaw))))
 
 (defn- animate-view!
   "Swing yaw (the short way round), and optionally pitch and distance, over swing-ms."
   [{:keys [anim ^DoubleProperty yaw ^DoubleProperty pitch ^DoubleProperty distance] :as c}
    {to-yaw :yaw to-pitch :pitch to-distance :distance}]
-  (stop-animation! c)
+  (stop-view-animation! c)
   (let [kv (fn [^DoubleProperty p v] (KeyValue. p (double v) Interpolator/EASE_BOTH))
-        values (cond-> [(kv yaw (shortest-target (.get yaw) (double to-yaw)))]
+        values (cond-> [(kv yaw (geo/swing-target (.get yaw) to-yaw))]
                  to-pitch (conj (kv pitch to-pitch))
                  to-distance (conj (kv distance to-distance)))
         t (Timeline. ^"[Ljavafx.animation.KeyFrame;"
                      (into-array KeyFrame [(KeyFrame. (Duration/millis swing-ms) nil nil
                                                       ^"[Ljavafx.animation.KeyValue;" (into-array KeyValue values))]))]
-    (.setOnFinished t (reify EventHandler (handle [_ _] (compare-and-set! anim t nil))))
+    (.setOnFinished t (reify EventHandler (handle [_ _] (when (compare-and-set! anim t nil) (normalize-yaw! c)))))
     (reset! anim t)
     (.play t)))
 
+(defn- view-pose [{:keys [^DoubleProperty yaw ^DoubleProperty pitch ^DoubleProperty distance]}]
+  (geo/camera-pose {:yaw (.get yaw) :pitch (.get pitch) :look-at look-at
+                    :camera-distance (* lens (.get distance))}))
+
+(defn- ray-at
+  "The camera ray through node-local pixel (x, y)."
+  [{:keys [^SubScene subscene ^PerspectiveCamera camera] :as c} x y]
+  (geo/pixel-ray (view-pose c) (.getFieldOfView camera) (.getWidth subscene) (.getHeight subscene) x y))
+
+(defn- square-at
+  "The square under node-local pixel (x, y), or nil."
+  [{:keys [^SubScene subscene ^PerspectiveCamera camera] :as c} x y]
+  (geo/pointer-square (view-pose c) (.getFieldOfView camera) (.getWidth subscene) (.getHeight subscene) x y))
+
+;; ---------------------------------------------------------------- component state
+
+;; (:state c) holds:
+;;   :entries     {sq entry} for the pieces on the board, each entry also carrying :piece
+;;   :spare       entries not in use (hidden), kept for reuse
+;;   :input       the sides whose pieces may be picked up
+;;   :selected    the square of the selected (or dragged) piece, or nil
+;;   :targets     its legal targets
+;;   :highlights  as last given to set-highlights!
+;;   :press       the pointer press in progress: {:mode :piece|:orbit|:none ...}
+;;   :held        the square of a dragged piece left where it was dropped, awaiting the shell
+;;   :move        the running animate-move!: {:timeline :finish}
+;;   :glides      {sq timeline} for pieces gliding home
+;;   :topples     {sq timeline} for kings toppling or toppled; :toppled the squares of fallen kings
+
+(defn- entry-at [c sq] (get-in @(:state c) [:entries sq]))
+
+(defn- stop-glide! [c sq]
+  (when-let [^Timeline t (get-in @(:state c) [:glides sq])]
+    (.stop t)
+    (swap! (:state c) update :glides dissoc sq)))
+
+(defn- glide-home!
+  "Glide the piece on `sq` back onto its square over snap-back-ms."
+  [c sq]
+  (when-let [e (entry-at c sq)]
+    (stop-glide! c sq)
+    (let [start (position-of e) blob-start (blob-position-of e) end (home sq)]
+      (when (not= start end)
+        (let [t (run-timeline! snap-back-ms
+                               (fn [f]
+                                 (let [[x y z] (geo/move-point start end 0.0 f)
+                                       [bx _ bz] (geo/move-point blob-start end 0.0 f)]
+                                   (place! e [x y z])
+                                   (place-blob! e bx bz)))
+                               (fn [] (swap! (:state c) update :glides dissoc sq)))]
+          (swap! (:state c) assoc-in [:glides sq] t))))))
+
+(defn- deselect! [c]
+  (swap! (:state c) assoc :selected nil :targets #{})
+  (refresh-marks! c))
+
+(defn- cancel-pick!
+  "Drop any selection, drag or held piece: lifted pieces glide home."
+  [c]
+  (let [{:keys [press held selected]} @(:state c)
+        lifted (remove nil? [held (when (:dragging? press) selected)])]
+    (swap! (:state c) assoc :press (when (= :orbit (:mode press)) press) :held nil)
+    (deselect! c)
+    (doseq [sq lifted] (glide-home! c sq))))
+
+;; ---------------------------------------------------------------- pointer
+
+(defn- piece-input?
+  "Whether pieces of this side may be picked up now."
+  [st colour]
+  (and (contains? (:input st) colour) (nil? (:move st))))
+
+(defn- pick-piece
+  "The square of the standing piece whose slab is nearest the camera under the ray."
+  [c ray]
+  (let [{:keys [entries toppled held]} @(:state c)
+        yaw (.get ^DoubleProperty (:yaw c))
+        front (- (/ geo/slab-thickness 2.0))]
+    (->> entries
+         (keep (fn [[sq e]]
+                 (when-not (or (contains? toppled sq) (= sq held))
+                   (let [[x _ z] (position-of e)]
+                     (when-let [t (geo/slab-hit ray {:at [x z] :yaw yaw :front front
+                                                     :outline (:outline (piece-parts (:piece e)))})]
+                       [t sq])))))
+         (sort-by first)
+         first
+         second)))
+
+(defn pointer-press!
+  "The pointer went down at node-local pixel (x, y). Selects a piece of a side
+  that has input (lighting its targets), moves the selected piece to a pressed
+  target, or else deselects and starts orbiting the camera."
+  [c x y]
+  (stop-view-animation! c)
+  (when (:held @(:state c)) (cancel-pick! c))
+  (let [{:keys [opts state]} c
+        st @state
+        hit (or (pick-piece c (ray-at c x y)) (square-at c x y))
+        piece (get-in st [:entries hit :piece])
+        own? (and piece (piece-input? st (side piece)) (not (contains? (:toppled st) hit)))]
+    (cond
+      own?
+      (let [targets (set ((:targets opts) hit))]
+        (if (seq targets)
+          (do (swap! state assoc :selected hit :targets targets
+                     :press {:mode :piece :sq hit :x x :y y :was-selected? (= hit (:selected st))})
+              (refresh-marks! c))
+          (do (swap! state assoc :press {:mode :none})
+              (deselect! c))))
+
+      (and (:selected st) (contains? (:targets st) hit))
+      (let [from (:selected st)]
+        (swap! state assoc :press {:mode :none})
+        (deselect! c)
+        ((:on-move opts) from hit))
+
+      :else
+      (do (swap! state assoc :press {:mode :orbit :x x :y y
+                                     :yaw0 (.get ^DoubleProperty (:yaw c)) :pitch0 (.get ^DoubleProperty (:pitch c))})
+          (deselect! c)))))
+
+(defn- follow-pointer!
+  "Hold the dragged piece `lift` above the board under the pointer, its shadow on
+  the square it would drop on."
+  [c sq x y]
+  (when-let [e (entry-at c sq)]
+    (let [ray (ray-at c x y)]
+      (when-let [[lx lz] (geo/lift-point ray lift)]
+        (place! e [lx (- lift) lz])
+        (when-let [[bx bz] (geo/lift-point ray 0.0)]
+          (place-blob! e bx bz))))))
+
+(defn pointer-drag!
+  "The pointer moved to node-local pixel (x, y) with the button down: drags the
+  pressed piece once it has moved more than 4 px, or orbits the camera."
+  [c x y]
+  (let [{:keys [state ^DoubleProperty yaw ^DoubleProperty pitch]} c
+        {:keys [mode sq dragging?] :as press} (:press @state)
+        dx (- (double x) (double (:x press 0.0))) dy (- (double y) (double (:y press 0.0)))]
+    (case mode
+      :piece (when (or dragging? (> (Math/hypot dx dy) drag-threshold-px))
+               (when-not dragging?
+                 (stop-glide! c sq)
+                 (swap! state assoc-in [:press :dragging?] true))
+               (follow-pointer! c sq x y))
+      :orbit (do (.set yaw (+ (double (:yaw0 press)) (* 0.4 dx)))
+                 (.set pitch (geo/clamp-pitch (+ (double (:pitch0 press)) (* 0.25 dy)))))
+      nil)))
+
+(defn pointer-release!
+  "The pointer went up at node-local pixel (x, y). A dragged piece is reported with
+  (on-move from to), to being nil unless the pointer is over one of its targets,
+  and stays where it was dropped until animate-move!, snap-back! or set-position!.
+  Releasing an undragged press on the piece that was already selected deselects it."
+  [c x y]
+  (let [{:keys [state opts]} c
+        {:keys [mode sq dragging? was-selected?] :as press} (:press @state)]
+    (swap! state assoc :press nil)
+    (case mode
+      :piece (if dragging?
+               (let [_ (follow-pointer! c sq x y)
+                     drop-sq (square-at c x y)
+                     to (when (contains? (:targets @state) drop-sq) drop-sq)]
+                 (swap! state assoc :held sq)
+                 (deselect! c)
+                 ((:on-move opts) sq to))
+               (when was-selected? (deselect! c)))
+      :orbit (normalize-yaw! c)
+      nil)
+    nil))
+
+(defn square->screen
+  "The node-local pixel [x y] where the centre of square sq appears."
+  [{:keys [^SubScene subscene ^PerspectiveCamera camera] :as c} sq]
+  (let [[x z] (geo/square-center sq)]
+    (geo/project (view-pose c) (.getFieldOfView camera) (.getWidth subscene) (.getHeight subscene) [x 0.0 z])))
+
 (defn- install-mouse!
-  "Drag to orbit (horizontal: yaw, vertical: pitch within the clamp), scroll to zoom."
-  [{:keys [^SubScene subscene ^DoubleProperty yaw ^DoubleProperty pitch ^DoubleProperty distance] :as c}]
-  (let [press (atom nil)]
-    (.setOnMousePressed subscene
-                        (reify EventHandler
+  "Mouse presses, drags and releases go to the pointer functions; scroll zooms."
+  [{:keys [^SubScene subscene ^Pane pane ^DoubleProperty distance] :as c}]
+  (let [local (fn [^MouseEvent e] (.sceneToLocal pane (.getSceneX e) (.getSceneY e)))
+        handler (fn [f] (reify EventHandler
                           (handle [_ e]
-                            (let [^MouseEvent e e]
-                              (stop-animation! c)
-                              (reset! press [(.getSceneX e) (.getSceneY e) (.get yaw) (.get pitch)])))))
-    (.setOnMouseDragged subscene
-                        (reify EventHandler
-                          (handle [_ e]
-                            (let [^MouseEvent e e]
-                              (when-let [[x0 y0 yaw0 pitch0] @press]
-                                (.set yaw (+ (double yaw0) (* 0.4 (- (.getSceneX e) (double x0)))))
-                                (.set pitch (geo/clamp-pitch (+ (double pitch0) (* 0.25 (- (.getSceneY e) (double y0)))))))))))
-    (.setOnMouseReleased subscene (reify EventHandler (handle [_ _] (reset! press nil))))
+                            (let [^Point2D p (local e)] (f c (.getX p) (.getY p))))))]
+    (.setOnMousePressed subscene (handler pointer-press!))
+    (.setOnMouseDragged subscene (handler pointer-drag!))
+    (.setOnMouseReleased subscene (handler pointer-release!))
     (.setOnScroll subscene
                   (reify EventHandler
                     (handle [_ e]
@@ -286,9 +644,11 @@
 ;; ---------------------------------------------------------------- component
 
 (defn create
-  "A new 3D board, empty until set-position! is called. opts:
-  :on-move (fn [from to]) and :targets (fn [from] -> #{sq}), used by piece
-  interaction (not yet wired in this version)."
+  "A new 3D board, empty until set-position! is called, with input off. opts:
+  :on-move (fn [from to]) - the user tried to move the piece on `from` to `to`;
+    to is nil when it was dropped anywhere but one of its targets.
+  :targets (fn [from] -> #{sq}) - the legal targets of the piece on `from`,
+    asked when it is pressed; an empty set means it cannot be picked up."
   [opts]
   (let [{dyaw :yaw dpitch :pitch ddist :distance} geo/default-view
         yaw (SimpleDoubleProperty. (double dyaw))
@@ -309,14 +669,16 @@
                 (-> .getTransforms (.setAll ^"[Ljavafx.scene.transform.Transform;"
                                             (into-array javafx.scene.transform.Transform
                                                         [yaw-rotate (Translate. px py pz)]))))
+        marks (Group.)
         pieces (Group.)
         blobs (Group.)
-        ;; blobs before the pieces, so a translucent blob can never be painted over a
-        ;; piece; a piece behind a blob never overlaps it on screen (it rises above
-        ;; its own base, and blobs stay inside their squares)
+        ;; translucent layers before the pieces, lowest first: markings, then shadow
+        ;; blobs, so neither can be painted over a piece; a piece behind them never
+        ;; overlaps them on screen (it rises above its own base, and they stay
+        ;; inside their squares)
         root (Group. ^"[Ljavafx.scene.Node;"
                      (into-array Node [(AmbientLight. (Color/gray ambient-level)) point
-                                       (board-node) blobs pieces camera]))
+                                       (board-node) marks blobs pieces camera]))
         subscene (doto (SubScene. root 1180.0 860.0 true SceneAntialiasing/BALANCED)
                    (.setFill scene-fill)
                    (.setCamera camera)
@@ -326,9 +688,12 @@
                (.setPrefSize 1180.0 860.0)
                (.setStyle "-fx-background-color: black;"))
         c {:opts opts :pane pane :subscene subscene :camera camera
-           :pieces pieces :blobs blobs :yaw-rotate yaw-rotate
+           :pieces pieces :blobs blobs :mark-views (marks-node marks) :yaw-rotate yaw-rotate
            :yaw yaw :pitch pitch :distance distance
-           :flipped (atom false) :anim (atom nil)}]
+           :flipped (atom false) :anim (atom nil)
+           :state (atom {:entries {} :spare [] :input #{} :selected nil :targets #{}
+                         :highlights {} :press nil :held nil :move nil
+                         :glides {} :topples {} :toppled #{}})}]
     (.bind (.angleProperty yaw-rotate) yaw)
     (.bind (.angleProperty pitch-rotate) (.negate pitch))   ; negative X rotation looks down
     (.bind (.zProperty dolly) (.multiply distance (double (- lens))))
@@ -349,26 +714,156 @@
   ^Node [c]
   (:pane c))
 
+(defn- stop-motion!
+  "Stop every piece animation. A running animate-move!'s on-finished is not called."
+  [c]
+  (let [{:keys [move glides topples]} @(:state c)]
+    (when-let [^Timeline t (:timeline move)] (.stop t))
+    (doseq [^Timeline t (concat (vals glides) (vals topples))] (.stop t))
+    (swap! (:state c) assoc :move nil :glides {} :topples {} :toppled #{})))
+
 (defn set-position!
   "Show the pieces of `board`: a 64-vector, a1 = 0 ... h8 = 63, each nil or a piece
-  keyword such as :wP."
-  [{:keys [^Group pieces ^Group blobs yaw-rotate]} board]
-  (let [placed (keep-indexed (fn [sq piece] (when piece [sq piece])) board)]
-    (.setAll (.getChildren pieces)
-             ^java.util.Collection
-             (vec (for [[sq piece] placed :let [[x z] (geo/square-center sq)]]
-               (doto (piece-node piece)
-                 ;; stand on the square, turned to face the camera's yaw
-                 (-> .getTransforms (.setAll ^"[Ljavafx.scene.transform.Transform;"
-                                             (into-array javafx.scene.transform.Transform
-                                                         [(Translate. x 0.0 z) yaw-rotate])))))))
-    (.setAll (.getChildren blobs)
-             ^java.util.Collection
-             (mapv (fn [[sq _]] (let [[x z] (geo/square-center sq)] (blob-node x z))) placed))))
+  keyword such as :wP. Stops any piece animation at once (its on-finished is never
+  called), stands fallen kings up, drops any selection, drag or held piece, and
+  puts every piece on its square. Highlights are left as they are. Piece nodes are
+  reused, those already showing the right piece on the right square first."
+  [c board]
+  (stop-motion! c)
+  (let [{:keys [state]} c
+        {:keys [entries spare]} @state
+        wanted (into {} (keep-indexed (fn [sq piece] (when piece [sq piece])) board))
+        kept (into {} (filter (fn [[sq e]] (= (:piece e) (wanted sq))) entries))
+        free (concat (vals (apply dissoc entries (keys kept))) spare)
+        missing (remove kept (keys wanted))
+        ;; new entries only for what the free ones cannot cover (made eagerly: a
+        ;; lazy supply would be realised one past what is needed)
+        fresh (vec (repeatedly (max 0 (- (count missing) (count free))) #(new-entry c)))
+        reused (map vector missing (concat free fresh))
+        entries' (into kept (map (fn [[sq e]] [sq (assoc e :piece (wanted sq))]) reused))
+        spare' (vec (drop (count missing) free))]
+    (doseq [[sq e] entries']
+      (dress! e (:piece e))
+      (place! e (home sq)))
+    (run! hide! spare')
+    (swap! state assoc :entries entries' :spare spare'
+           :selected nil :targets #{} :held nil
+           :press (let [p (:press @state)] (when (= :orbit (:mode p)) p)))
+    (refresh-marks! c)))
+
+(defn set-input!
+  "Let the pieces of `sides` (a set of :white/:black) be picked up; #{} turns piece
+  input off. A selection or drag of a piece whose side loses input is cancelled
+  (the piece glides home). Camera orbit and zoom always work."
+  [c sides]
+  (let [{:keys [state]} c
+        sides (set sides)
+        {:keys [selected held entries]} (swap! state assoc :input sides)
+        picked (or selected held)]
+    (when (and picked (not (some-> (entries picked) :piece side sides)))
+      (cancel-pick! c))))
+
+(defn set-highlights!
+  "Mark the board: {:last-move [from to]|nil :check sq|nil :hint [from to]|nil}."
+  [c highlights]
+  (swap! (:state c) assoc :highlights highlights)
+  (refresh-marks! c))
+
+(defn snap-back!
+  "Glide a dragged or dropped piece home (about 150 ms) and drop any selection."
+  [c]
+  (cancel-pick! c))
+
+(defn animate-move!
+  "Play a move: {:from :to :captured-sq :rook {:from :to} :promo piece}. The piece
+  slides from wherever it is (a dropped piece from where it was let go) to `to`
+  over 220 ms; a piece on :captured-sq rises and fades over 200 ms; a castling
+  rook moves at the same time, hopping over the king; with :promo the slab is
+  swapped for that piece on arrival. Piece input is off while it runs. Calls
+  (on-finished) once, on the JavaFX thread, when everything has finished, unless
+  set-position! interrupts it first. A move already running is completed at once."
+  [c {:keys [from to captured-sq rook promo]} on-finished]
+  (let [{:keys [state ^Group pieces]} c]
+    (when-let [finish (:finish (:move @state))] (finish))
+    (let [{:keys [held press selected]} @state
+          dragged (when (:dragging? press) selected)]
+      ;; a different piece lifted by the user goes home; the mover keeps its place
+      (swap! state assoc :press (when (= :orbit (:mode press)) press) :held nil)
+      (deselect! c)
+      (doseq [sq [held dragged] :when (and sq (not= sq from))] (glide-home! c sq)))
+    (doseq [sq [from captured-sq (:from rook)] :when sq] (stop-glide! c sq))
+    (let [{:keys [entries]} @state
+          mover (entries from)
+          victim (when (and captured-sq (not= captured-sq from)) (entries captured-sq))
+          castle-rook (when rook (entries (:from rook)))
+          from-pos (some-> mover position-of)
+          from-blob (some-> mover blob-position-of)
+          rook-pos (some-> castle-rook position-of)
+          ;; a lifted piece comes straight down; one at rest hops
+          arc (if (and from-pos (< (double (second from-pos)) -0.01)) 0.0 slide-arc)
+          total (max slide-ms (if victim capture-ms 0.0))
+          entries' (cond-> (dissoc entries from)
+                     captured-sq (dissoc captured-sq)
+                     castle-rook (-> (dissoc (:from rook)) (assoc (:to rook) castle-rook))
+                     mover (assoc to (cond-> mover promo (assoc :piece promo))))
+          frame! (fn [f]
+                   (let [ms (* (double f) total)
+                         s (min 1.0 (/ ms slide-ms))]
+                     (when mover
+                       (let [[x y z] (geo/move-point from-pos (home to) arc s)
+                             [bx _ bz] (geo/move-point from-blob (home to) 0.0 s)]
+                         (place! mover [x y z])
+                         (place-blob! mover bx bz)))
+                     (when castle-rook
+                       (place! castle-rook (geo/move-point rook-pos (home (:to rook)) rook-arc s)))
+                     (when victim
+                       (let [u (min 1.0 (/ ms capture-ms))
+                             [x _ z] (home captured-sq)]
+                         (place! victim [x (- (* capture-rise (geo/ease-in-out u))) z])
+                         (fade! victim (:piece victim) (- 1.0 u))))))
+          done (atom false)
+          finish (fn []
+                   (when (compare-and-set! done false true)
+                     (when-let [^Timeline t (:timeline (:move @state))] (.stop t))
+                     (frame! 1.0)
+                     (when (and mover promo) (dress! mover promo))
+                     (when victim (hide! victim))
+                     (swap! state assoc :move nil)
+                     (refresh-marks! c)
+                     (on-finished)))]
+      (when victim
+        ;; drawn last, so its fading slab blends over everything behind it
+        (.toFront ^Node (:node victim)))
+      ;; the captured piece is spare from now on, so set-position! can reuse it
+      (swap! state (fn [st] (cond-> (assoc st :entries entries' :move {:finish finish})
+                              victim (update :spare conj victim))))
+      (refresh-marks! c)
+      (let [t (run-timeline! total frame! finish)]
+        (swap! state (fn [st] (if (= finish (:finish (:move st))) (assoc-in st [:move :timeline] t) st)))))))
+
+(defn topple-kings!
+  "Tip the kings of `sides` (a set of :white/:black) over onto the board, face up,
+  over 600 ms, falling away from the viewer and turning a little as they go. They stay down until the next set-position!."
+  [c sides]
+  (let [{:keys [state]} c
+        {:keys [entries toppled]} @state]
+    (doseq [[sq e] entries
+            :let [piece (:piece e)]
+            :when (and (#{:wK :bK} piece) (contains? (set sides) (side piece)) (not (contains? toppled sq)))]
+      (let [{:keys [^Rotate twist ^Translate slide ^Rotate tip]} e
+            height (:height (piece-parts piece))
+            t (run-timeline! topple-ms
+                             (fn [f]
+                               (let [pose (geo/topple-pose height f)]
+                                 (.setAngle twist (double (:twist pose)))
+                                 (.setAngle tip (- (double (:angle pose))))
+                                 (.setZ slide (double (:slide pose)))))
+                             (fn []))]
+        (swap! state (fn [st] (-> st (update :toppled conj sq) (assoc-in [:topples sq] t))))))))
 
 (defn set-flipped!
   "Swing the camera to Black's side (true, yaw 180) or White's (false, yaw 0) over
-  600 ms, the shorter way round."
+  600 ms, the shorter way round; at exactly half a turn, back the way it came."
   [c flipped?]
   (reset! (:flipped c) (boolean flipped?))
   (animate-view! c {:yaw (if flipped? 180.0 0.0)}))
