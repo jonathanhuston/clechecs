@@ -1,0 +1,16 @@
+{:paths ["src" "resources"]
+ :deps {org.clojure/clojure        {:mvn/version "1.12.3"}
+        cljfx/cljfx                {:mvn/version "1.10.366"
+                                    :exclusions [org.openjfx/javafx-web org.openjfx/javafx-media]}
+        org.openjfx/javafx-base     {:mvn/version "27.0.1"}
+        org.openjfx/javafx-graphics {:mvn/version "27.0.1"}
+        org.openjfx/javafx-controls {:mvn/version "27.0.1"}}
+ :aliases
+ {:test {:extra-paths ["test" "dev"]
+         :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+         :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+         :main-opts ["-m" "cognitect.test-runner"]}
+  :dev {:extra-paths ["dev" "test"]
+        :jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}}
+          :ns-default build}}}
