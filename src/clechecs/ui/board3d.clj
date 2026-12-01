@@ -520,15 +520,19 @@
           (swap! (:state c) assoc-in [:glides sq] t))))))
 
 (defn- ease-height!
-  "Ease the piece on `sq` up or down to height y (0 on the board) over raise-ms,
-  standing where it is; its shadow stays on the board."
+  "Ease the piece on `sq` over raise-ms to height y (0 on the board) exactly
+  above its own square, from wherever it is (a glide home it interrupts is
+  finished on the way); its shadow stays on the board below it."
   [c sq y]
   (when-let [e (entry-at c sq)]
     (stop-glide! c sq)
-    (let [[x y0 z] (position-of e)]
-      (when (not= (double y0) (double y))
+    (let [[x0 y0 z0] (position-of e)
+          [hx _ hz] (home sq)
+          to [hx (double y) hz]]
+      (when (not= [x0 y0 z0] to)
         (let [t (run-timeline! raise-ms
-                               (fn [f] (place! e [x (+ y0 (* (- y y0) (geo/ease-in-out f))) z]))
+                               (fn [f] (let [k (geo/ease-in-out f)]
+                                         (place! e (mapv (fn [a b] (+ a (* (- b a) k))) [x0 y0 z0] to))))
                                (fn [] (swap! (:state c) update :glides dissoc sq)))]
           (swap! (:state c) assoc-in [:glides sq] t))))))
 

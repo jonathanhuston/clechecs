@@ -260,11 +260,11 @@
 (defmethod handle :set-highlights [s {:keys [on?]}]
   (if (or (not (boolean? on?)) (= on? (highlights-on? s)))
     [s []]
-    (let [[s fx] (if (:hinting? s)       ; only a hint search: the computer's goes on
-                   [(-> s (update :search-id inc) (assoc :hinting? false)) [[:cancel-search]]]
-                   [s []])
-          s (-> s (assoc-in [:prefs :highlights?] on?) (assoc :hint nil))]
-      [s (conj fx [:show-targets on?] [:highlights (highlights s)] [:save-prefs (:prefs s)])])))
+    (let [[unhinted fx] (if (:hinting? s)       ; only a hint search: the computer's goes on
+                          [(-> s (update :search-id inc) (assoc :hinting? false)) [[:cancel-search]]]
+                          [s []])
+          s' (-> unhinted (assoc-in [:prefs :highlights?] on?) (assoc :hint nil))]
+      [s' (conj fx [:show-targets on?] [:highlights (highlights s')] [:save-prefs (:prefs s')])])))
 
 (defmethod handle :flip [s _]
   (let [b (not (:flipped? s))]

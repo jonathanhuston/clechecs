@@ -12,7 +12,7 @@
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
   drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
   second-press, held-then-input-off, position-mid-drag, topple-twice, superseded,
-  highlights-off.
+  highlights-off, highlights-off-repress.
 
   The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
   pointer entry points with a temporary prefs file, one scenario per run (`all`
@@ -124,6 +124,13 @@
   "The squares whose marking quad is visible."
   [c]
   (vec (keep-indexed (fn [i ^Node v] (when (.isVisible v) (sq-name i))) (:mark-views c))))
+
+(defn- offset
+  "The piece on s: its base's x and z offset from the square's centre, and its height."
+  [c s]
+  (when-let [^Translate p (:pos (entry c s))]
+    (let [[cx cz] (geo/square-center (sq s))]
+      (format "offset [%.3f %.3f] height %.3f" (- (.getX p) (double cx)) (- (.getZ p) (double cz)) (.getY p)))))
 
 (defn- on-move-count [{:keys [log]}] (count (filter #(str/starts-with? % "on-move") @log)))
 
@@ -366,7 +373,20 @@
               (log! ctx "after the move: f3 height" (format "%.3f" (height c "f3")) "| off the board:" (off-the-board c)
                     "| marks shown:" (marks-shown c)))
             (click "e2") [:wait 200]
-            (fn [{:keys [c] :as ctx}] (log! ctx "pressed e2 (no targets): off the board:" (off-the-board c)))]}})
+            (fn [{:keys [c] :as ctx}] (log! ctx "pressed e2 (no targets): off the board:" (off-the-board c)))]}
+
+   "highlights-off-repress"
+   {:targets {"e2" #{"e3" "e4"}} :respond reject
+    :steps [(fn [{:keys [c]}] (board3d/set-show-targets! c false))
+            (press "e2") (drag-to "e2" "e5") (drop-on "e5")
+            [:wait 40]
+            (fn [{:keys [c] :as ctx}] (log! ctx "40 ms into the glide home: e2" (offset c "e2")))
+            (click "e2")
+            (fn [{:keys [c] :as ctx}] (log! ctx "re-pressed e2: selected" (sq-name (:selected @(:state c))) "|" (offset c "e2")))
+            [:wait 400] [:snap "selected"]
+            (fn [{:keys [c] :as ctx}] (log! ctx "re-press settled: e2" (offset c "e2")))
+            (click "d5" 0.0) [:wait 400] [:snap "deselected"]
+            (fn [{:keys [c] :as ctx}] (log! ctx "deselected: selected" (sq-name (:selected @(:state c))) "| e2" (offset c "e2")))]}})
 
 ;; ---------------------------------------------------------------- driver
 
