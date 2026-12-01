@@ -2,7 +2,9 @@
   "Standard algebraic notation: writing moves (`san`) and reading them (`parse-san`)."
   (:require [clojure.string :as str]
             [clechecs.position :as p]
-            [clechecs.engine :as e]))
+            [clechecs.engine :as e]
+            [clechecs.engine.levels :as levels]
+            [clechecs.game :as g]))
 
 (def ^:private piece-letter {:N "N" :B "B" :R "R" :Q "Q" :K "K"})
 
@@ -22,9 +24,9 @@
 
 (defn- disambiguation
   "Minimal origin text so that `move` is the only legal move of its piece kind to the square."
-  [pos {:keys [from to] :as move}]
+  [pos legal {:keys [from to]}]
   (let [piece (get-in pos [:board from])
-        rivals (->> (e/legal-moves pos)
+        rivals (->> legal
                     (filter #(and (= to (:to %))
                                   (not= from (:from %))
                                   (= piece (get-in pos [:board (:from %)]))))
@@ -42,21 +44,25 @@
       (e/in-check? after) "+"
       :else "")))
 
-(defn san
-  "Standard algebraic notation for a legal `move` of `pos`."
-  [pos {:keys [from to promo] :as move}]
-  (let [piece (get-in pos [:board from])
-        body (cond
+(defn- san-body
+  "SAN of `move` without check or mate suffix; `legal` are the legal moves of `pos`."
+  [pos legal {:keys [from to promo] :as move}]
+  (let [piece (get-in pos [:board from])]
+    (cond
                (castling-move? pos move) (if (> to from) "O-O" "O-O-O")
                (= :P (kind piece)) (str (when (capture? pos move) (file-char from))
                                         (when (capture? pos move) "x")
                                         (p/sq-name to)
                                         (when promo (str "=" (str/upper-case (name promo)))))
                :else (str (piece-letter (kind piece))
-                          (disambiguation pos move)
+                          (disambiguation pos legal move)
                           (when (capture? pos move) "x")
-                          (p/sq-name to)))]
-    (str body (check-suffix pos move))))
+                          (p/sq-name to)))))
+
+(defn san
+  "Standard algebraic notation for a legal `move` of `pos`."
+  [pos move]
+  (str (san-body pos (e/legal-moves pos) move) (check-suffix pos move)))
 
 (defn- normalise
   "Strip annotation marks and check signs, unify castling zeros and promotion `=`."
@@ -71,6 +77,144 @@
   [pos s]
   (when (string? s)
     (let [target (normalise s)
-          matches (filter #(= target (normalise (san pos %))) (e/legal-moves pos))]
+          legal (e/legal-moves pos)
+          matches (filter #(= target (normalise (san-body pos legal %))) legal)]
       (when (and (seq target) (= 1 (count matches)))
         (first matches)))))
+
+;; ---------------------------------------------------------------- PGN
+
+(defn san-list
+  "The SAN of every move of game `g`, in order."
+  [g]
+  (mapv (fn [pos move] (san pos move)) (:positions g) (:moves g)))
+
+(defn- player-name [g colour]
+  (if (= :computer (get-in g [:players colour]))
+    (str "Cléchecs (" (:name (levels/level (:level g))) ")")
+    "Human"))
+
+(defn- result-token [g]
+  (if-let [{:keys [outcome]} (g/result g)]
+    (case outcome :white "1-0" :black "0-1" :draw "1/2-1/2")
+    "*"))
+
+(defn- tag [k v]
+  (str "[" k " \"" (str/replace v #"[\\\"]" "\\\\$0") "\"]\n"))
+
+(defn- movetext-tokens [g]
+  (let [sans (san-list g)]
+    (concat
+     (mapcat (fn [i pos text]
+               (cond
+                 (= :white (:turn pos)) [(str (:fullmove pos) ".") text]
+                 (zero? i) [(str (:fullmove pos) "...") text]
+                 :else [text]))
+             (range) (:positions g) sans)
+     [(result-token g)])))
+
+(defn- wrap [tokens width]
+  (->> tokens
+       (reduce (fn [lines t]
+                 (let [line (peek lines)]
+                   (if (and line (<= (+ (count line) 1 (count t)) width))
+                     (conj (pop lines) (str line " " t))
+                     (conj lines t))))
+               [])
+       (str/join "\n")))
+
+(defn pgn
+  "PGN text for game `g`, dated `date-string` (yyyy.mm.dd)."
+  [g date-string]
+  (let [start (first (:positions g))
+        result (result-token g)]
+    (str (tag "Event" "Cléchecs game")
+         (tag "Site" "?")
+         (tag "Date" date-string)
+         (tag "Round" "-")
+         (tag "White" (player-name g :white))
+         (tag "Black" (player-name g :black))
+         (tag "Result" result)
+         (when (not= p/start start)
+           (str (tag "SetUp" "1") (tag "FEN" (p/fen start))))
+         "\n"
+         (wrap (movetext-tokens g) 80)
+         "\n")))
+
+(defn- bad-pgn [message ply]
+  (ex-info message {:type :bad-pgn :ply ply}))
+
+(def ^:private result-tokens #{"1-0" "0-1" "1/2-1/2" "*"})
+(def ^:private tag-re #"\[\s*(\w+)\s+\"((?:[^\"\\]|\\.)*)\"\s*\]")
+
+(defn- skip-to
+  "Index just past the first `c` at or after `i`, or the end of `s`."
+  [^String s ^long i c]
+  (let [j (.indexOf s (int c) (int i))]
+    (if (neg? j) (count s) (inc j))))
+
+(defn- skip-variation [^String s ^long i]
+  (loop [i i depth 1]
+    (cond
+      (or (zero? depth) (>= i (count s))) i
+      :else (case (.charAt s i)
+              \( (recur (inc i) (inc depth))
+              \) (recur (inc i) (dec depth))
+              \{ (recur (long (skip-to s (inc i) \})) depth)
+              (recur (inc i) depth)))))
+
+(defn- read-pgn
+  "{:tags {name value} :moves [token…]} for the first game in `s`."
+  [^String s]
+  (let [n (count s)]
+    (loop [i 0 tags {} moves [] line-start? true]
+      (if (>= i n)
+        {:tags tags :moves moves}
+        (let [c (.charAt s i)]
+          (cond
+            (Character/isWhitespace c) (recur (inc i) tags moves (or line-start? (= \newline c)))
+            (and (= \[ c) line-start?)
+            (if (seq moves)
+              {:tags tags :moves moves}
+              (let [end (skip-to s i \newline)
+                    [_ k v] (re-find tag-re (subs s i end))]
+                (recur end (if k (assoc tags k (str/replace v #"\\(.)" "$1")) tags) moves true)))
+            (= \{ c) (recur (skip-to s i \}) tags moves false)
+            (= \; c) (recur (skip-to s i \newline) tags moves false)
+            (= \( c) (recur (skip-variation s (inc i)) tags moves false)
+            (= \$ c) (recur (loop [j (inc i)] (if (and (< j n) (Character/isDigit (.charAt s j))) (recur (inc j)) j))
+                            tags moves false)
+            :else
+            (let [end (loop [j i]
+                        (if (and (< j n) (not (Character/isWhitespace (.charAt s j)))
+                                 (not (#{\{ \; \( \$} (.charAt s j))))
+                          (recur (inc j))
+                          j))
+                  word (subs s i end)]
+              (cond
+                (result-tokens word) {:tags tags :moves moves}
+                :else
+                (let [text (str/replace word #"^\d+\.*" "")]
+                  (recur (max end (inc i)) tags
+                         (if (str/blank? text) moves (conj moves text)) false))))))))))
+
+(defn- start-position [tags]
+  (if-let [fen (get tags "FEN")]
+    (let [pos (p/parse-fen fen)]
+      (if (and pos (e/valid-position? pos))
+        pos
+        (throw (bad-pgn "Invalid FEN in PGN" 0))))
+    p/start))
+
+(defn parse-pgn
+  "The first game in PGN text `s`, both players human. Throws ex-info with
+  {:type :bad-pgn :ply n} (n is 1-based; 0 for a bad FEN or no moves)."
+  [s]
+  (when-not (string? s) (throw (bad-pgn "PGN must be text" 0)))
+  (let [{:keys [tags moves]} (read-pgn s)]
+    (when (empty? moves) (throw (bad-pgn "No moves in PGN" 0)))
+    (reduce (fn [game [ply text]]
+              (or (some->> (parse-san (g/position game) text) (g/play game))
+                  (throw (bad-pgn (str "Cannot play " text) ply))))
+            (g/new-game {:start (start-position tags)})
+            (map-indexed (fn [i m] [(inc i) m]) moves))))

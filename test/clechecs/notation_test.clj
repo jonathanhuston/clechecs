@@ -2,7 +2,13 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clechecs.position :as p]
             [clechecs.engine :as e]
+            [clechecs.game :as g]
+            [clojure.string :as str]
             [clechecs.notation :as n]))
+
+(defn mv [u] (p/parse-uci u))
+(defn play-all [g us] (reduce #(g/play %1 (mv %2)) g us))
+(def hvc (g/new-game {:players {:white :human :black :computer} :level :novice}))
 
 (defn s [fen from to & [promo]]
   (n/san (p/parse-fen fen) (cond-> {:from (p/sq from) :to (p/sq to)} promo (assoc :promo promo))))
@@ -31,3 +37,64 @@
   (testing "round trip over every legal move of a busy position"
     (let [pos (p/parse-fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")]
       (doseq [m (e/legal-moves pos)] (is (= m (n/parse-san pos (n/san pos m))))))))
+
+(def scholars ["e2e4" "e7e5" "f1c4" "b8c6" "d1h5" "g8f6" "h5f7"])
+(deftest pgn-out
+  (let [g (play-all hvc scholars) text (n/pgn g "2026.11.30")]
+    (is (= ["e4" "e5" "Bc4" "Nc6" "Qh5" "Nf6" "Qxf7#"] (n/san-list g)))
+    (is (str/includes? text "[White \"Human\"]"))
+    (is (str/includes? text "[Black \"Cléchecs (Novice)\"]"))
+    (is (str/includes? text "[Result \"1-0\"]"))
+    (is (str/ends-with? (str/trim text) "1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0"))))
+(deftest pgn-round-trip
+  (let [g (play-all hvc scholars)]
+    (is (= (:moves g) (:moves (n/parse-pgn (n/pgn g "2026.11.30"))))))
+  (let [g (g/play (g/new-game {:start (p/parse-fen "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1")}) (mv "a1a8"))
+        back (n/parse-pgn (n/pgn g "2026.11.30"))]
+    (is (= (g/position g) (g/position back)))))
+(deftest pgn-from-elsewhere
+  (let [g (n/parse-pgn "[Event \"x\"]\n\n1. e4 {best by test} e5 $1 2. Nf3 (2. f4 exf4 (2... d5)) 2... Nc6 ; rest\n3. Bb5 a6 *\n\n[Event \"second game\"]\n\n1. d4 *")]
+    (is (= ["e4" "e5" "Nf3" "Nc6" "Bb5" "a6"] (n/san-list g))))
+  (is (= ["e4" "e5" "Nf3"] (n/san-list (n/parse-pgn "1.e4 e5 2.Nf3"))))
+  (is (= ["e4"] (n/san-list (n/parse-pgn "1. e4 {unterminated"))))
+  (is (= ["e4" "e5"] (n/san-list (n/parse-pgn "1. e4 e5 (2. Nf3 Nc6")))))
+(deftest pgn-bad
+  (doseq [[text ply] [["" 0] ["[Event \"x\"]\n\n*" 0] ["not a game" 1] ["1. e4 e5 2. Ke3" 3] ["1. e4 e5 2. Nf3 Qz" 4]]]
+    (is (= {:type :bad-pgn :ply ply}
+           (try (n/parse-pgn text) (catch clojure.lang.ExceptionInfo x (select-keys (ex-data x) [:type :ply])))))))
+
+(defn- bad-ply [x]
+  (try (n/parse-pgn x) nil (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:type :ply]))))
+
+(deftest pgn-edge-cases
+  (is (= {:type :bad-pgn :ply 0} (bad-ply nil)))
+  (is (= {:type :bad-pgn :ply 0} (bad-ply "[FEN \"nonsense\"]\n\n1. e4 *")))
+  (is (= {:type :bad-pgn :ply 0} (bad-ply "[FEN \"8/8/8/8/8/8/8/8 w - - 0 1\"]\n\n1. Ke2 *")))
+  (testing "moves after the game has ended are illegal"
+    (is (= {:type :bad-pgn :ply 5} (bad-ply "1. f3 e5 2. g4 Qh4# 2. a3")))
+    (is (= {:type :bad-pgn :ply 5} (bad-ply "1. f3 e5 2. g4 Qh4# 3. a3"))))
+  (testing "FEN tag sets the start; black to move writes N..."
+    (let [fen "4k3/8/8/8/8/8/4p3/7K b - - 0 7"
+          g (n/parse-pgn (str "[SetUp \"1\"]\n[FEN \"" fen "\"]\n\n7... e1=Q+"))]
+      (is (= fen (p/fen (first (:positions g)))))))
+  (testing "tags are escaped and ordered"
+    (let [g (g/new-game {:start (p/parse-fen "4k3/8/8/8/8/8/8/R3K3 b Q - 3 9")})
+          text (n/pgn (g/play g (mv "e8d8")) "2026.01.02")]
+      (is (str/includes? text "[Event \"Cléchecs game\"]\n[Site \"?\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n[White \"Human\"]\n[Black \"Human\"]\n[Result \"*\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/8/8/8/8/R3K3 b Q - 3 9\"]\n\n9... Kd8 *\n")))))
+
+(deftest pgn-long-game
+  (let [start (System/nanoTime)
+        game (loop [game (g/new-game {}) i 0]
+               (if (or (g/result game) (>= i 160))
+                 game
+                 (let [m (:move (e/search (g/position game) {:max-depth 1 :seed i :noise 40
+                                                             :history (g/history game)}))]
+                   (recur (g/play game m) (inc i)))))
+        text (n/pgn game "2026.11.30")]
+    (is (>= (count (:moves game)) 60))
+    (is (every? #(<= (count %) 80) (str/split-lines text)))
+    (let [t0 (System/nanoTime)
+          back (n/parse-pgn text)
+          ms (/ (- (System/nanoTime) t0) 1e6)]
+      (is (= (:moves game) (:moves back)))
+      (is (< ms 1000) (str "parse took " ms " ms")))))
