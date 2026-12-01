@@ -11,8 +11,17 @@
   (1600 x 900), board-orbit (yaw 35).
   Interaction: drag, click, illegal, capture, castle, promote, topple, highlights,
   drag-accepted, capture-by-click, en-passant, interrupted, flip-and-back, input-off,
-  second-press, held-then-input-off, position-mid-drag, topple-twice, superseded."
-  (:require [clechecs.position :as position]
+  second-press, held-then-input-off, position-mid-drag, topple-twice, superseded.
+
+  The whole app (`clechecs.ui.app`), driven through app/dispatch! and the board's
+  pointer entry points with a temporary prefs file, one scenario per run (`all`
+  does not include them): app, app-promotion, app-mate, app-black,
+  app-undo-while-thinking, app-resize, app-relaunch. They snapshot the whole
+  window to <out-dir>/<scenario>[-<moment>].png."
+  (:require [clechecs.game :as game]
+            [clechecs.position :as position]
+            [clechecs.prefs :as prefs]
+            [clechecs.ui.app :as app]
             [clechecs.ui.board3d :as board3d]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io]
@@ -22,9 +31,14 @@
            (javafx.beans.property DoubleProperty)
            (javafx.event Event)
            (javafx.geometry Point2D)
-           (javafx.scene Node Parent Scene)
-           (javafx.scene.input MouseButton MouseEvent)
-           (javafx.scene.transform Rotate Translate)
+           (java.awt.image BufferedImage)
+           (javafx.scene Node Parent Scene SnapshotParameters)
+           (javafx.scene.control Button)
+           (javafx.scene.image PixelFormat WritableImage)
+           (javafx.scene.input KeyCode KeyEvent MouseButton MouseEvent)
+           (javafx.scene.paint Color)
+           (javafx.scene.transform Rotate Scale Translate)
+           (javax.imageio ImageIO)
            (javafx.scene.layout StackPane)
            (javafx.stage Stage)))
 
@@ -403,17 +417,244 @@
   (Platform/exit)
   (System/exit status))
 
+;; ---------------------------------------------------------------- app scenarios
+;; Steps: [:wait ms], [:until label pred timeout-ms], [:snap moment], (fn [ctx]).
+;; ctx: {:app app-map :c board :log atom :out dir :scenario name}.
+
+(defn- logic-state [{:keys [app]}] (:logic @(:state app)))
+(defn- moves-played [ctx] (count (:moves (:game (logic-state ctx)))))
+(defn- stage-of ^Stage [{:keys [app]}] @(:stage app))
+
+(defn- idle?
+  "Nothing moving: no search, no piece animation, no camera swing."
+  [ctx]
+  (let [s (logic-state ctx)]
+    (and (not (:thinking? s)) (not (:animating? s)) (nil? @(:anim (:c ctx))))))
+
+(defn- snap-window!
+  "Write the whole window's content to file as a PNG at the screen's scale."
+  [ctx file]
+  (let [st (stage-of ctx)
+        root (.getRoot (.getScene st))
+        s (.getOutputScaleX st)
+        ^WritableImage img (.snapshot root (doto (SnapshotParameters.)
+                                             (.setTransform (Scale. s s))
+                                             (.setFill Color/BLACK))
+                                      nil)
+        w (int (.getWidth img)) h (int (.getHeight img))
+        px (int-array (* w h))
+        _ (.getPixels (.getPixelReader img) 0 0 w h (PixelFormat/getIntArgbInstance) px 0 w)
+        out (BufferedImage. w h BufferedImage/TYPE_INT_ARGB)]
+    (.setRGB out 0 0 w h px 0 w)
+    (io/make-parents (io/file file))
+    (ImageIO/write out "png" (io/file file))))
+
+(defn- dispatching [event] (fn [_] (app/dispatch! event)))
+
+(defn- log-title-and-moves [ctx]
+  (let [s (logic-state ctx)]
+    (log! ctx "title:" (pr-str (.getTitle (stage-of ctx))))
+    (log! ctx "move list:" (pr-str (mapv #(str/join " " %) (app/move-rows (:game s)))))))
+
+(defn- search-threads []
+  (count (filter #(and (= "clechecs-search" (.getName ^Thread %)) (.isAlive ^Thread %))
+                 (keys (Thread/getAllStackTraces)))))
+
+(defn- fire-press!
+  "A primary mouse press on node (at its top-left corner)."
+  [^Node node]
+  (let [^Point2D p (.localToScene node 2.0 2.0)]
+    (Event/fireEvent node (MouseEvent. MouseEvent/MOUSE_PRESSED (.getX p) (.getY p) (.getX p) (.getY p)
+                                       MouseButton/PRIMARY 1 false false false false true false false
+                                       false false false nil))))
+
+(defn- lookup ^Node [ctx selector] (.lookup (.getScene (stage-of ctx)) selector))
+
+(defn- drag-pawn [from to]
+  [(press from) (drag-to from to) (drop-on to)
+   [:until "the promotion chooser" #(some? (:pending-promotion (logic-state %))) 2000]
+   [:wait 150]])
+
+(defn- piece-on [ctx s] (get-in (game/position (:game (logic-state ctx))) [:board (sq s)]))
+
+(def ^:private legals-mate
+  "[Event \"Légal's mate\"]\n\n1. e4 e5 2. Nf3 d6 3. Bc4 Bg4 4. Nc3 g6 5. Nxe5 Bxd1 6. Bxf7+ Ke7 7. Nd5# 1-0\n")
+
+(def ^:private save-count (atom 0))
+
+(defn- file-text [f] (if (.exists (io/file f)) (pr-str (slurp f)) "(no file yet)"))
+
+(def app-scenarios
+  {"app" {:steps [(dispatching {:type :board-move :from 12 :to 28})
+                  [:until "the engine's reply" #(and (= 2 (moves-played %)) (idle? %)) 15000]
+                  [:wait 150] [:snap nil]
+                  log-title-and-moves]}
+
+   "app-promotion"
+   {:steps (concat
+            [(dispatching {:type :paste-fen :text "1k6/4P3/8/8/8/8/5PPP/6K1 w - - 0 1"})
+             [:until "the pasted position" idle? 3000]]
+            (drag-pawn "e7" "e8")
+            [[:snap nil]
+             (fn [ctx]
+               (fire-press! (lookup ctx ".promotion-cover"))
+               (log! ctx "after a click outside the chooser: pending" (pr-str (:pending-promotion (logic-state ctx)))))
+             [:wait 400]
+             (fn [{:keys [c] :as ctx}] (log! ctx "the pawn is back at" (where c "e7") "| e7 holds" (piece-on ctx "e7")
+                                             "| chooser shown:" (some? (lookup ctx ".promotion-chooser"))))]
+            (drag-pawn "e7" "e8")
+            [(fn [ctx]
+               (Event/fireEvent (.getScene (stage-of ctx))
+                                (KeyEvent. KeyEvent/KEY_PRESSED "" "" KeyCode/ESCAPE false false false false))
+               (log! ctx "after Escape: pending" (pr-str (:pending-promotion (logic-state ctx)))))
+             [:wait 400]]
+            (drag-pawn "e7" "e8")
+            [(fn [ctx]
+               (let [buttons (vec (.lookupAll (.getRoot (.getScene (stage-of ctx))) ".promotion-chooser .button"))]
+                 (log! ctx "chooser buttons:" (count buttons) "- firing the fourth (knight)")
+                 (.fire ^Button (nth buttons 3))))
+             [:until "the knight's arrival" #(not (:animating? (logic-state %))) 2000]
+             [:wait 100] [:snap "knight"]
+             (fn [ctx] (log! ctx "e8 holds" (piece-on ctx "e8")))
+             log-title-and-moves])}
+
+   "app-mate" {:steps [(dispatching {:type :open-pgn :text legals-mate})
+                       [:until "the position" idle? 3000]
+                       [:wait 900] [:snap nil]
+                       log-title-and-moves
+                       (fn [ctx] (log! ctx "captured:" (pr-str (game/captured (:game (logic-state ctx))))))]}
+
+   "app-black" {:steps [(dispatching {:type :new-game :mode :computer-vs-black})
+                        [:until "the computer's first move" #(and (= 1 (moves-played %)) (idle? %)) 15000]
+                        [:wait 150] [:snap nil]
+                        log-title-and-moves
+                        (fn [ctx] (log! ctx "flipped:" (:flipped? (logic-state ctx))
+                                        "| input:" (pr-str (:input @(:state (:c ctx))))))]}
+
+   "app-undo-while-thinking"
+   {:steps [(dispatching {:type :set-level :level :fierce})
+            ;; out of the opening book, so the engine really searches
+            (dispatching {:type :paste-fen :text "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"})
+            [:until "the pasted position" idle? 3000]
+            (dispatching {:type :board-move :from 11 :to 19})
+            [:until "the engine thinking" #(:thinking? (logic-state %)) 3000]
+            [:wait 500]
+            (fn [ctx] (log! ctx "thinking:" (:thinking? (logic-state ctx)) "| moves:" (moves-played ctx)
+                            "| live clechecs-search threads:" (search-threads)))
+            (dispatching {:type :undo})
+            (fn [ctx] (log! ctx "undo dispatched"))
+            [:wait 5000]
+            (fn [ctx] (log! ctx "5 s after undo: moves in the game:" (moves-played ctx)
+                            "| thinking:" (:thinking? (logic-state ctx))
+                            "| live clechecs-search threads:" (search-threads)
+                            "| title:" (pr-str (.getTitle (stage-of ctx)))))]}
+
+   "app-resize"
+   {:steps [(fn [ctx] (log! ctx "prefs writes before resizing:" @save-count))
+            (fn [ctx] (.setWidth (stage-of ctx) 1000.0))
+            (fn [ctx] (.setHeight (stage-of ctx) 700.0))
+            (fn [ctx] (.setWidth (stage-of ctx) 1050.0))
+            (fn [ctx] (.setHeight (stage-of ctx) 720.0))
+            (fn [ctx] (.setWidth (stage-of ctx) 1100.0))
+            (fn [ctx] (.setHeight (stage-of ctx) 760.0))
+            (fn [ctx] (.setWidth (stage-of ctx) 1120.4))
+            (fn [ctx] (.setHeight (stage-of ctx) 780.6))
+            (fn [ctx] (log! ctx "resized 8 times; prefs writes so far:" @save-count))
+            [:wait 1000]
+            (fn [ctx] (log! ctx "1 s later: prefs writes:" @save-count
+                            "| file:" (file-text (:prefs-file ctx))))]}
+
+   "app-relaunch"
+   {:exit-on-close? false
+    :steps [(dispatching {:type :set-level :level :decent})
+            (dispatching {:type :new-game :mode :human-vs-human})
+            (fn [ctx] (.setWidth (stage-of ctx) 1000.0) (.setHeight (stage-of ctx) 700.0))
+            [:wait 200]
+            (fn [ctx] (log! ctx "closing; prefs file holds:" (file-text (:prefs-file ctx)))
+              (.close (stage-of ctx)))
+            [:wait 100]
+            (fn [ctx] (log! ctx "after close; prefs file holds:" (file-text (:prefs-file ctx))))
+            (fn [{:keys [ctx-ref prefs-file]}]
+              (let [a @(app/start! {:prefs-file prefs-file :exit-on-close? false})]
+                (swap! ctx-ref assoc :app a :c (:board a))))
+            [:until "the new window" #(some-> (stage-of %) .isShowing) 3000]
+            [:wait 300]
+            (fn [ctx]
+              (let [s (logic-state ctx) st (stage-of ctx)]
+                (log! ctx "relaunched: level" (:level (:game s)) "| mode" (:mode s)
+                      "| window" (Math/round (.getWidth st)) "x" (Math/round (.getHeight st))
+                      "| title" (pr-str (.getTitle st)))))]}})
+
+(defn- run-app-steps!
+  "Run the steps one per pulse against the context in ctx-ref, then (done)."
+  [ctx-ref steps done]
+  (let [queue (atom (seq steps))
+        not-before (atom 0)
+        deadline (atom nil)
+        fail (fn [t] (.printStackTrace ^Throwable t) (quit! 1))]
+    (.start (proxy [AnimationTimer] []
+              (handle [now]
+                (let [ctx (assoc @ctx-ref :ctx-ref ctx-ref)]
+                  (when (>= (long now) (long @not-before))
+                    (if-let [step (first @queue)]
+                      (try
+                        (reset! not-before 0)
+                        (cond
+                          (fn? step) (do (swap! queue rest) (step ctx))
+                          (= :wait (first step)) (do (swap! queue rest)
+                                                     (reset! not-before (+ (long now) (* 1000000 (long (second step))))))
+                          (= :until (first step)) (let [[_ label pred ms] step]
+                                                    (when-not @deadline (reset! deadline (+ (long now) (* 1000000 (long ms)))))
+                                                    (cond
+                                                      (pred ctx) (do (reset! deadline nil) (swap! queue rest))
+                                                      (> (long now) (long @deadline))
+                                                      (do (log! ctx "TIMED OUT waiting for" label)
+                                                          (reset! deadline nil) (reset! queue nil))))
+                          (= :snap (first step)) (let [moment (second step)
+                                                       f (str (io/file (:out ctx) (str (:scenario ctx) (when moment (str "-" moment)) ".png")))]
+                                                   (swap! queue rest)
+                                                   (snap-window! ctx f)
+                                                   (log! ctx "wrote" f)))
+                        (catch Throwable t (fail t)))
+                      (do (.stop ^AnimationTimer this)
+                          (done))))))))))
+
+(defn- run-app-scenario! [scenario out]
+  (let [{:keys [steps exit-on-close?] :or {exit-on-close? false}} (app-scenarios scenario)
+        prefs-file (doto (java.io.File/createTempFile "clechecs-demo-prefs" ".edn") (.delete) (.deleteOnExit))
+        log (atom [])
+        ctx-ref (atom nil)
+        real-save prefs/save-prefs!]
+    ;; count the app's prefs writes (the app calls prefs/save-prefs! through its var)
+    (alter-var-root #'prefs/save-prefs! (constantly (fn [f m] (swap! save-count inc) (real-save f m))))
+    (let [a (or @(app/start! {:prefs-file prefs-file :exit-on-close? exit-on-close?})
+                (throw (ex-info "The app did not start" {})))]
+      (reset! ctx-ref {:app a :c (:board a) :log log :out out :scenario scenario :prefs-file prefs-file})
+      (after-frames! 30 #(some-> ^Stage @(:stage a) .isShowing)
+                     (fn []
+                       (run-app-steps! ctx-ref steps
+                                       (fn []
+                                         (doseq [line @log] (println (str scenario ": " line)))
+                                         (quit! 0))))))))
+
 (defn -main [scenario out]
-  (let [names (if (= "all" scenario) (sort (keys scenarios)) [scenario])]
-    (when-let [unknown (seq (remove scenarios names))]
-      (println "Unknown scenario" (first unknown) "- one of all," (str/join ", " (sort (keys scenarios))))
+  (let [app? (contains? app-scenarios scenario)
+        names (if (= "all" scenario) (sort (keys scenarios)) [scenario])]
+    (when-let [unknown (seq (remove #(or (scenarios %) (app-scenarios %)) names))]
+      (println "Unknown scenario" (first unknown) "- one of all,"
+               (str/join ", " (sort (concat (keys scenarios) (keys app-scenarios)))))
       (System/exit 2))
     (Platform/setImplicitExit false)
-    (Platform/startup
-     (fn []
-       (letfn [(run [[n & more]]
-                 (if n
-                   (try (run-scenario! n out #(run more))
-                        (catch Throwable t (.printStackTrace t) (quit! 1)))
-                   (quit! 0)))]
-         (run names))))))
+    ;; loading cljfx (through clechecs.ui.app) has already started the toolkit
+    (let [go (fn []
+               (if app?
+                 (try (run-app-scenario! scenario out)
+                      (catch Throwable t (.printStackTrace t) (quit! 1)))
+                 (letfn [(run [[n & more]]
+                           (if n
+                             (try (run-scenario! n out #(run more))
+                                  (catch Throwable t (.printStackTrace t) (quit! 1)))
+                             (quit! 0)))]
+                   (run names))))]
+      (try (Platform/startup go)
+           (catch IllegalStateException _ (Platform/runLater go))))))

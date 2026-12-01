@@ -1,0 +1,90 @@
+/* Cléchecs: the window around the board. Black, quiet, light grey type. */
+
+.root {
+    -fx-background-color: black;
+    -fx-font-size: 13px;
+}
+
+.side-panel {
+    -fx-background-color: black;
+    -fx-padding: 14 12 14 10;
+    -fx-spacing: 12;
+}
+
+.move-list,
+.move-list > .viewport {
+    -fx-background: black;
+    -fx-background-color: black;
+    -fx-padding: 0;
+}
+
+.move-list .scroll-bar:vertical {
+    -fx-background-color: transparent;
+    -fx-pref-width: 8;
+}
+
+.move-list .scroll-bar .thumb {
+    -fx-background-color: #2e2e2e;
+    -fx-background-radius: 4;
+}
+
+.move-list .scroll-bar .increment-button,
+.move-list .scroll-bar .decrement-button,
+.move-list .scroll-bar .increment-arrow,
+.move-list .scroll-bar .decrement-arrow,
+.move-list .scroll-bar .track,
+.move-list .scroll-bar .track-background {
+    -fx-background-color: transparent;
+    -fx-padding: 0;
+    -fx-shape: "";
+}
+
+.move-row .label {
+    -fx-text-fill: #b4b4b4;
+}
+
+.move-row .move-number {
+    -fx-text-fill: #6e6e6e;
+}
+
+.promotion-cover {
+    -fx-background-color: rgba(0, 0, 0, 0.35);
+}
+
+.promotion-chooser {
+    -fx-background-color: #161616;
+    -fx-border-color: #3a3a3a;
+    -fx-border-width: 1;
+    -fx-background-radius: 6;
+    -fx-border-radius: 6;
+    -fx-padding: 10;
+    -fx-spacing: 6;
+}
+
+.promotion-chooser .button {
+    -fx-background-color: transparent;
+    -fx-background-radius: 4;
+    -fx-padding: 6 10 6 10;
+}
+
+.promotion-chooser .button:hover,
+.promotion-chooser .button:focused {
+    -fx-background-color: #2a2a2a;
+}
+
+.promotion-chooser .button:armed {
+    -fx-background-color: #3a3a3a;
+}
+
+.dialog-pane {
+    -fx-background-color: #1c1c1c;
+}
+
+.dialog-pane > .content.label,
+.dialog-pane .header-panel .label {
+    -fx-text-fill: #c8c8c8;
+}
+
+.dialog-pane .header-panel {
+    -fx-background-color: #1c1c1c;
+}

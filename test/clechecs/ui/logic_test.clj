@@ -260,3 +260,23 @@
 (deftest unknown-event
   (is (= [s0 []] (run s0 {:type :dance})))
   (is (= [s0 []] (run s0 {}))))
+
+(deftest input-and-menus
+  (is (= #{:white} (l/input-sides s0)))
+  (is (= {:undo false :redo false :hint true :level true} (l/menu-state s0)))
+  (let [[animating] (run s0 e2e4)
+        [thinking] (run animating {:type :animation-done})]
+    (is (= #{} (l/input-sides animating))) (is (= #{} (l/input-sides thinking)))
+    (is (= {:undo true :redo false :hint false :level true} (l/menu-state thinking)))
+    (let [[undone] (run thinking {:type :undo})]
+      (is (= #{:white} (l/input-sides undone)))
+      (is (= {:undo false :redo true :hint true :level true} (l/menu-state undone)))))
+  (let [[s] (run s0 {:type :new-game :mode :computer-vs-black})]
+    (is (= #{} (l/input-sides s))) (is (false? (:hint (l/menu-state s)))))
+  (let [[s] (moves hvh "e2e4")]
+    (is (= #{:black} (l/input-sides s))) (is (false? (:level (l/menu-state s)))))
+  (let [[s] (run (pasted hvh "4k3/P7/8/8/8/8/8/4K3 w - - 0 1") {:type :board-move :from 48 :to 56})]
+    (is (= #{} (l/input-sides s))))
+  (let [[s] (run s0 {:type :hint})] (is (false? (:hint (l/menu-state s)))))
+  (let [[s] (moves hvh "f2f3" "e7e5" "g2g4" "d8h4")]
+    (is (= #{} (l/input-sides s))) (is (false? (:hint (l/menu-state s))))))

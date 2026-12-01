@@ -195,8 +195,11 @@
       (or (play-move sf move) sf))
     [s []]))
 
+(defn- hint-allowed? [s]
+  (not (or (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))))
+
 (defmethod handle :hint [s _]
-  (if (or (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))
+  (if-not (hint-allowed? s)
     [s []]
     (let [id (inc (:search-id s))
           game (:game s)]
@@ -290,3 +293,21 @@
              (not (over? s)) (not (busy? s)))
       (into #{} (comp (filter #(= from (:from %))) (map :to)) (engine/legal-moves pos))
       #{})))
+
+(defn input-sides
+  "The sides whose pieces may be picked up now: the side to move when a human
+  plays it and nothing is in the way (no search, animation, promotion choice,
+  finished game), else #{}."
+  [s]
+  (if (and (human-to-move? s) (not (over? s)) (not (busy? s)))
+    #{(g/turn (:game s))}
+    #{}))
+
+(defn menu-state
+  "Which commands can do something now: {:undo :redo :hint :level} booleans."
+  [s]
+  (let [game (:game s)]
+    {:undo (boolean (seq (:moves game)))
+     :redo (boolean (seq (:redo game)))
+     :hint (hint-allowed? s)
+     :level (boolean (some #{:computer} (vals (:players game))))}))
