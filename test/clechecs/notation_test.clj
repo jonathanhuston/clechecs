@@ -117,3 +117,12 @@
   ;; final review A1: castling rights the pieces cannot back up are dropped
   (is (= {:type :bad-pgn :ply 1}
          (bad-ply "[SetUp \"1\"]\n[FEN \"4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w KQkq - 0 1\"]\n\n1. O-O O-O-O *"))))
+
+(deftest pgn-plays-on-past-automatic-draws
+  ;; final review A2: the reader plays by legality only
+  (let [g (n/parse-pgn "1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. e4 e5 *")]
+    (is (= 10 (count (:moves g))))
+    (is (nil? (g/result g))))
+  (let [g (n/parse-pgn "1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 1/2-1/2")]
+    (is (= 8 (count (:moves g))))
+    (is (= {:outcome :draw :reason :threefold} (g/result g)))))

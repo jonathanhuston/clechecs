@@ -218,7 +218,9 @@
   (let [{:keys [tags moves]} (read-pgn (str/replace s #"^\uFEFF" ""))]
     (when (empty? moves) (throw (bad-pgn "No moves in PGN" 0)))
     (reduce (fn [game [ply text]]
-              (or (some->> (parse-san (g/position game) text) (g/play game))
+              ;; by legality only: an unclaimed automatic draw does not stop the reader
+              (or (when-let [m (parse-san (g/position game) text)]
+                    (g/play game m {:ignore-draws? true}))
                   (throw (bad-pgn (str "Cannot play " text) ply))))
             (g/new-game {:start (start-position tags)})
             (map-indexed (fn [i m] [(inc i) m]) moves))))

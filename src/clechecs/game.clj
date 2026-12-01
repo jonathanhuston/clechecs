@@ -44,15 +44,19 @@
        (= :computer (get-in g [:players (turn g)]))))
 
 (defn play
-  "The game after move, or nil if the move is illegal or the game is over."
-  [g move]
-  (let [move (cond-> (select-keys move [:from :to])
-               (some? (:promo move)) (assoc :promo (:promo move)))]
-    (when (and (nil? (result g)) (engine/legal? (position g) move))
-      (-> g
-          (update :positions conj (engine/make-move (position g) move))
-          (update :moves conj move)
-          (assoc :redo [])))))
+  "The game after move, or nil if the move is illegal or the game is over.
+  With {:ignore-draws? true} an automatic draw (repetition, fifty moves,
+  insufficient material) does not end the game: any legal move is accepted,
+  as when reading a PGN."
+  ([g move] (play g move nil))
+  ([g move {:keys [ignore-draws?]}]
+   (let [move (cond-> (select-keys move [:from :to])
+                (some? (:promo move)) (assoc :promo (:promo move)))]
+     (when (and (or ignore-draws? (nil? (result g))) (engine/legal? (position g) move))
+       (-> g
+           (update :positions conj (engine/make-move (position g) move))
+           (update :moves conj move)
+           (assoc :redo []))))))
 
 (defn- step-back [g]
   (-> g

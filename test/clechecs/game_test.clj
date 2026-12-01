@@ -76,3 +76,14 @@
 
 (deftest non-standard-start
   (is (nil? (g/moves-uci (g/new-game {:start (p/parse-fen "4k3/8/8/8/8/8/8/R3K3 w - - 0 1")})))))
+
+(deftest draws-and-the-ignore-draws-option
+  ;; final review A2
+  (let [g (play-all hvc (take 8 (cycle ["g1f3" "g8f6" "f3g1" "f6g8"])))]
+    (is (= :threefold (:reason (g/result g))))
+    (is (nil? (g/play g (mv "e2e4"))))
+    (let [g2 (g/play g (mv "e2e4") {:ignore-draws? true})]
+      (is (= 9 (count (:moves g2)))))
+    (is (nil? (g/play g (mv "e2e5") {:ignore-draws? true}))))
+  (let [mate (play-all hvc ["f2f3" "e7e5" "g2g4" "d8h4"])]
+    (is (nil? (g/play mate (mv "a2a3") {:ignore-draws? true})))))
