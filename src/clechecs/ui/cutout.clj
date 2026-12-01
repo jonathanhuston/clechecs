@@ -26,6 +26,31 @@
                                            (throw (ex-info "No such piece art" {:piece piece :resource res}))))]
          (ImageIO/read in))))))
 
+(defn- swap-colours
+  "A copy of img with every pixel's red, green and blue replaced by 255 minus
+  their value and its alpha kept (non-premultiplied ARGB)."
+  ^BufferedImage [^BufferedImage img]
+  (let [w (.getWidth img) h (.getHeight img)
+        argb (.getRGB img 0 0 w h nil 0 w)
+        out (BufferedImage. w h BufferedImage/TYPE_INT_ARGB)]
+    (dotimes [i (alength argb)]
+      (aset argb i (unchecked-int (bit-xor (aget argb i) 0x00ffffff))))
+    (.setRGB out 0 0 w h argb 0 w)
+    out))
+
+(def display-image
+  "(display-image :wK) -> the picture shown for the piece. A black piece is shown
+  as drawn; a white piece is shown as the black piece of its kind with black and
+  white swapped, so both colours carry the black drawings' heavier line weight.
+  The two drawings of a kind share one silhouette, so outlines still come from
+  piece-image. Built once per piece."
+  (memoize
+   (fn [piece]
+     (let [[col kind] (name piece)]
+       (if (= \w col)
+         (swap-colours (piece-image (keyword (str "b" kind))))
+         (piece-image piece))))))
+
 ;; ---------------------------------------------------------------- mask
 
 (def ^:private alpha-threshold 128)

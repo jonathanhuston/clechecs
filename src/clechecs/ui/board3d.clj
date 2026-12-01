@@ -137,7 +137,7 @@
   "The drawing with every pixel composited over the face colour by its alpha, so
   the texture is fully opaque. Opaque pixels are left exactly as they are."
   ^Image [piece]
-  (let [^BufferedImage img (cutout/piece-image piece)
+  (let [^BufferedImage img (cutout/display-image piece)
         w (.getWidth img) h (.getHeight img)
         argb (.getRGB img 0 0 w h nil 0 w)
         ^Color bg (face-colour (side piece))

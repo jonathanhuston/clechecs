@@ -149,3 +149,23 @@
   ;; final review B11
   (is (= (c/outline (c/piece-image :wN)) (c/piece-outline :wN)))
   (is (identical? (c/piece-outline :wN) (c/piece-outline :wN))))
+
+(deftest display-images
+  (doseq [k ["K" "Q" "R" "B" "N" "P"]
+          :let [w (keyword (str "w" k)) b (keyword (str "b" k))
+                dw (c/display-image w) raw (c/piece-image w) bl (c/piece-image b)]]
+    (is (identical? bl (c/display-image b)) "black pieces are shown as drawn")
+    (is (= [(.getWidth raw) (.getHeight raw)] [(.getWidth dw) (.getHeight dw)]))
+    (is (identical? dw (c/display-image w)) "built once")
+    (testing "every pixel is the black drawing with colours swapped and alpha kept"
+      (is (every? true?
+                  (for [y (range 0 (.getHeight bl) 7) x (range 0 (.getWidth bl) 7)
+                        :let [p (.getRGB bl x y) q (.getRGB dw x y)]]
+                    (and (= (unsigned-bit-shift-right p 24) (unsigned-bit-shift-right q 24))
+                         (= (bit-and 0xffffff q) (bit-and 0xffffff (bit-not p))))))))
+    (testing "more dark ink than the thin original"
+      (let [dark (fn [img] (count (for [y (range 0 (.getHeight img) 3) x (range 0 (.getWidth img) 3)
+                                         :let [p (.getRGB img x y)]
+                                         :when (and (> (unsigned-bit-shift-right p 24) 200)
+                                                    (< (bit-and 0xff p) 80))] 1)))]
+        (is (> (dark dw) (dark raw)))))))

@@ -20,7 +20,7 @@
 (defn render ^BufferedImage []
   (let [img  (BufferedImage. canvas canvas BufferedImage/TYPE_INT_ARGB)
         g    (.createGraphics img)
-        k    (cutout/piece-image :wN)
+        k    (cutout/display-image :wN)
         kh   (.getHeight k)
         kw   (.getWidth k)
         s    (/ knight-height kh)

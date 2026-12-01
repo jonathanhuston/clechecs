@@ -105,7 +105,7 @@
   down its right edge)."
   (memoize
    (fn [piece]
-     (let [^BufferedImage src (cutout/piece-image piece)
+     (let [^BufferedImage src (cutout/display-image piece)
            [[x0 y0] & more] (cutout/piece-outline piece)
            path (doto (Path2D$Double.) (.moveTo (double x0) (double y0)))
            out (BufferedImage. (.getWidth src) (.getHeight src) BufferedImage/TYPE_INT_ARGB)
