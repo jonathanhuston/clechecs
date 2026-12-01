@@ -30,13 +30,15 @@
   (-> (double deg) (max min-pitch) (min max-pitch)))
 
 (defn clamp-distance
-  "Camera distance from the board centre limited to [9, 20]."
+  "View distance (zoom-equivalent, see default-view) limited to [9, 20]."
   [d]
   (-> (double d) (max min-distance) (min max-distance)))
 
 (def default-view
-  "Yaw 0 looks from White's side; pitch is degrees down from the horizontal."
-  {:yaw 0.0 :pitch 57.0 :distance 13.0})
+  "Yaw 0 looks from White's side; pitch is degrees down from the horizontal.
+  Distance is a zoom-equivalent; the 3D board places its long-lens camera at a
+  fixed multiple of it."
+  {:yaw 0.0 :pitch 45.0 :distance 13.0})
 
 (defn ray-plane-y
   "Where the ray origin + t*dir (t >= 0) meets the horizontal plane at height y,

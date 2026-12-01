@@ -8,7 +8,14 @@
 
   Board space is the one in `clechecs.ui.geometry`: squares 1.0 wide in the XZ
   plane at y = 0, centred on the origin, up is negative y, file a..h along +x,
-  rank 1..8 along +z. At yaw 0 the camera stands on White's side (negative z)."
+  rank 1..8 along +z. At yaw 0 the camera stands on White's side (negative z).
+
+  Rendering pipeline: the JVM must run with -Dprism.order=es2 (the :dev and :test
+  aliases set it). JavaFX 27's default Metal pipeline on macOS does not depth-test
+  materials that have a diffuse map, so a slab further back is painted over one in
+  front (and the shadow blobs over the pieces). The ES2 (OpenGL) pipeline renders
+  it correctly. Setting the property from code is unreliable: loading this
+  namespace already initialises Prism's settings."
   (:require [clechecs.ui.cutout :as cutout]
             [clechecs.ui.geometry :as geo]
             [clojure.java.io :as io])
@@ -54,11 +61,19 @@
 
 (def ^:private square-depth 0.08)
 (def ^:private look-at
-  "The point the camera orbits at the view's distance, in the camera's yaw frame:
-  a little in front of the board's centre, which balances the frame between the
-  near edge and the tops of the far rank's pieces. Yaw turns about the board's
-  centre, so both sides see the same picture."
-  [0.0 0.0 -0.4])
+  "The point the camera aims at, in the camera's yaw frame: a little beyond the
+  board's centre, which balances the frame between the near edge and the tops of
+  the far rank's pieces. Yaw turns about the board's centre, so both sides see
+  the same picture."
+  [0.0 0.0 0.15])
+
+(def ^:private lens
+  "Long-lens factor. The view's distance (geometry/default-view, clamped to [9, 20])
+  is a zoom-equivalent: the camera actually stands lens * distance from the orbit
+  point, and the field of view is narrowed to match (see fit-field-of-view!). A
+  far camera with a narrow lens sees every rank from nearly the same angle, so
+  the near pieces are not looked down on much more steeply than the far ones."
+  2.5)
 
 (def ^:private fit-margin
   "Extra room around the board, as a factor on the extent it needs."
@@ -197,7 +212,7 @@
   [^PerspectiveCamera camera yaw pitch w h]
   (when (and (pos? w) (pos? h))
     (let [aspect (/ (double w) (double h))
-          d (double (:distance geo/default-view))
+          d (* lens (double (:distance geo/default-view)))
           ya (Math/toRadians yaw) cy (Math/cos ya) sy (Math/sin ya)
           pa (Math/toRadians pitch) cp (Math/cos pa) sp (Math/sin pa)
           [lx ly lz] look-at
@@ -280,7 +295,7 @@
         [lx ly lz] look-at
         camera (doto (PerspectiveCamera. true)
                  (.setNearClip 0.5)
-                 (.setFarClip 100.0)
+                 (.setFarClip 200.0)
                  (-> .getTransforms (.setAll ^"[Ljavafx.scene.transform.Transform;"
                                              (into-array javafx.scene.transform.Transform
                                                          [yaw-rotate (Translate. lx ly lz) pitch-rotate dolly]))))
@@ -309,7 +324,7 @@
            :flipped (atom false) :anim (atom nil)}]
     (.bind (.angleProperty yaw-rotate) yaw)
     (.bind (.angleProperty pitch-rotate) (.negate pitch))   ; negative X rotation looks down
-    (.bind (.zProperty dolly) (.negate distance))
+    (.bind (.zProperty dolly) (.multiply distance (double (- lens))))
     (.bind (.widthProperty subscene) (.widthProperty pane))
     (.bind (.heightProperty subscene) (.heightProperty pane))
     (let [refit (reify ChangeListener
