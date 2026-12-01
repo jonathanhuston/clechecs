@@ -79,3 +79,13 @@
 
 (deftest keys-are-fixed
   (is (= 8641452769990217819 (b/key (b/from-position p/start))) "seeded Zobrist keys, same every run"))
+
+(deftest key-index-counts-history
+  (let [hist [p/start p/start p/start]
+        bd (b/from-position p/start hist)
+        idx #(aget ^longs (.st ^clechecs.engine.board.Board bd) b/ST-KEY-IDX)
+        m (b/move (p/sq "e2") (p/sq "e4") 1)]
+    (is (= 3 (idx)) "starts at (count history), not 0")
+    (b/make! bd m) (is (= 4 (idx)))
+    (b/make-null! bd) (is (= 5 (idx)))
+    (b/unmake-null! bd) (b/unmake! bd m) (is (= 3 (idx)))))

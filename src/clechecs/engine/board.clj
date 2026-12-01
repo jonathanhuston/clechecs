@@ -1,7 +1,16 @@
 (ns clechecs.engine.board
   "Mutable internal board for the engine: bitboards plus a mailbox in primitive
   arrays, make/unmake with an undo stack, and Zobrist hashing.
-  Squares are 0-63 with a1 = 0, h1 = 7, a8 = 56, h8 = 63."
+  Squares are 0-63 with a1 = 0, h1 = 7, a8 = 56, h8 = 63.
+
+  st[ST-KEY-IDX] is the index of the current position's key in `keys` (and of
+  the undo record the next move will write). It starts at (count history),
+  not 0, and rises by one per make!/make-null!. It is not distance from a
+  search root: callers needing that must count their own ply.
+
+  make-null! resets the halfmove clock, so repetition? never looks back past a
+  null move, and it does not advance the fullmove number, so to-position is only
+  meaningful when no null move is outstanding."
   (:refer-clojure :exclude [key])
   (:import [java.util Random]))
 
@@ -30,7 +39,7 @@
 (def ^:const ST-HALFMOVE 3)
 (def ^:const ST-FULLMOVE 4)
 (def ^:const ST-KEY 5)
-(def ^:const ST-PLY 6)
+(def ^:const ST-KEY-IDX 6)
 
 ;; castling bits
 (def ^:const CASTLE-K 1)
@@ -61,7 +70,7 @@
 ;; ---------------------------------------------------------------- board
 
 (deftype Board [^longs bb ^bytes sq ^longs st ^longs undo ^longs keys])
-;; st[ST-PLY] is the index of the current position in `keys`: it starts at
+;; st[ST-KEY-IDX] is the index of the current position in `keys`: it starts at
 ;; (count history) and rises by one per make!/make-null!. The undo record for
 ;; the move that left keys[i] lives at undo[i * UNDO-STRIDE].
 
@@ -150,7 +159,7 @@
      (aset st ST-EP (if-let [ep (:ep pos)] (long ep) -1))
      (aset st ST-HALFMOVE (long (:halfmove pos)))
      (aset st ST-FULLMOVE (long (:fullmove pos)))
-     (aset st ST-PLY n)
+     (aset st ST-KEY-IDX n)
      (Board. bb sq st undo ks))))
 
 (defn to-position
@@ -202,8 +211,8 @@
         castling (aget st ST-CASTLING)
         ep (aget st ST-EP)
         halfmove (aget st ST-HALFMOVE)
-        ply (aget st ST-PLY)
-        u (* ply UNDO-STRIDE)
+        idx (aget st ST-KEY-IDX)
+        u (* idx UNDO-STRIDE)
         captured (long (cond
                          (= flag EP-CAPTURE) (if (= us WHITE) BP WP)
                          (= CAPTURE (bit-and flag CAPTURE)) (aget sq to)
@@ -248,8 +257,8 @@
     (aset st ST-HALFMOVE (if (or (= piece WP) (= piece BP) (>= captured 0)) 0 (inc halfmove)))
     (when (= us BLACK) (aset st ST-FULLMOVE (inc (aget st ST-FULLMOVE))))
     (aset st ST-KEY k)
-    (aset st ST-PLY (inc ply))
-    (aset ks (inc ply) k)
+    (aset st ST-KEY-IDX (inc idx))
+    (aset ks (inc idx) k)
     nil))
 
 (defn unmake!
@@ -258,8 +267,8 @@
   (let [^longs bb (.bb b) ^bytes sq (.sq b) ^longs st (.st b)
         ^longs undo (.undo b) ^longs ks (.keys b)
         from (move-from m) to (move-to m) flag (move-flag m)
-        ply (dec (aget st ST-PLY))
-        u (* ply UNDO-STRIDE)
+        idx (dec (aget st ST-KEY-IDX))
+        u (* idx UNDO-STRIDE)
         us (bit-xor (aget st ST-SIDE) 1)
         captured (aget undo u)
         placed (long (aget sq to))
@@ -281,8 +290,8 @@
     (aset st ST-EP (aget undo (+ u 2)))
     (aset st ST-HALFMOVE (aget undo (+ u 3)))
     (when (= us BLACK) (aset st ST-FULLMOVE (dec (aget st ST-FULLMOVE))))
-    (aset st ST-KEY (aget ks ply))
-    (aset st ST-PLY ply)
+    (aset st ST-KEY (aget ks idx))
+    (aset st ST-KEY-IDX idx)
     nil))
 
 (defn make-null!
@@ -290,8 +299,8 @@
   so positions before a null move never count as repetitions."
   [^Board b]
   (let [^longs st (.st b) ^longs undo (.undo b) ^longs ks (.keys b)
-        ply (aget st ST-PLY)
-        u (* ply UNDO-STRIDE)
+        idx (aget st ST-KEY-IDX)
+        u (* idx UNDO-STRIDE)
         ep (aget st ST-EP)
         k (bit-xor (aget st ST-KEY) (z-ep ep) (aget z-piece Z-SIDE))]
     (aset undo u EMPTY)
@@ -302,31 +311,31 @@
     (aset st ST-EP -1)
     (aset st ST-HALFMOVE 0)
     (aset st ST-KEY k)
-    (aset st ST-PLY (inc ply))
-    (aset ks (inc ply) k)
+    (aset st ST-KEY-IDX (inc idx))
+    (aset ks (inc idx) k)
     nil))
 
 (defn unmake-null!
   "Take back a null move made with `make-null!`."
   [^Board b]
   (let [^longs st (.st b) ^longs undo (.undo b) ^longs ks (.keys b)
-        ply (dec (aget st ST-PLY))
-        u (* ply UNDO-STRIDE)]
+        idx (dec (aget st ST-KEY-IDX))
+        u (* idx UNDO-STRIDE)]
     (aset st ST-SIDE (bit-xor (aget st ST-SIDE) 1))
     (aset st ST-EP (aget undo (+ u 2)))
     (aset st ST-HALFMOVE (aget undo (+ u 3)))
-    (aset st ST-KEY (aget ks ply))
-    (aset st ST-PLY ply)
+    (aset st ST-KEY (aget ks idx))
+    (aset st ST-KEY-IDX idx)
     nil))
 
 (defn repetition?
   "True when the current key occurred earlier since the last capture or pawn move."
   [^Board b]
   (let [^longs st (.st b) ^longs ks (.keys b)
-        ply (aget st ST-PLY)
-        k (aget ks ply)
-        stop (max 0 (- ply (aget st ST-HALFMOVE)))]
-    (loop [i (- ply 2)]
+        idx (aget st ST-KEY-IDX)
+        k (aget ks idx)
+        stop (max 0 (- idx (aget st ST-HALFMOVE)))]
+    (loop [i (- idx 2)]
       (cond
         (< i stop) false
         (= k (aget ks i)) true
