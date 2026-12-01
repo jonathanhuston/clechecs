@@ -3,8 +3,10 @@
   maps ({:from sq :to sq} plus :promo :q|:r|:b|:n). Everything else in the app
   talks to the engine through this namespace."
   (:require [clechecs.engine.board :as b]
-            [clechecs.engine.movegen :as mg])
-  (:import [clechecs.engine.board Board]))
+            [clechecs.engine.movegen :as mg]
+            [clechecs.engine.search :as search])
+  (:import [clechecs.engine.board Board]
+           [java.util.concurrent.atomic AtomicBoolean]))
 
 (set! *warn-on-reflection* true)
 
@@ -33,10 +35,13 @@
 
 (defn- encode-move
   "Engine-encoded long for move map mv on board bd: the legal move whose from,
-  to and promotion piece match, or nil when mv is not legal."
+  to and promotion piece match, or nil when mv is not legal. An explicit
+  `:promo nil` counts as no promotion piece."
   [^Board bd mv]
-  (some (fn [m] (when (= (decode-move m) (select-keys mv [:from :to :promo])) m))
-        (legal-encoded bd)))
+  (let [want (cond-> {:from (:from mv) :to (:to mv)}
+               (some? (:promo mv)) (assoc :promo (:promo mv)))]
+    (some (fn [m] (when (= (decode-move m) want) m))
+          (legal-encoded bd))))
 
 (defn legal-moves
   "Vector of move maps for every legal move in pos."
@@ -105,3 +110,38 @@
          (not-any? #{:wP :bP} edge)
          (let [other (if (= :white (:turn pos)) :black :white)]
            (not (mg/in-check? (b/from-position (assoc pos :turn other))))))))
+
+;; ---------------------------------------------------------------- search
+
+(defn search
+  "Best move for the side to move in pos. Returns
+  {:move mv :score cp :depth d :nodes n :pv [mv ...] :time-ms t} with moves as
+  move maps; :move is nil when there is no legal move. Options are those of
+  `clechecs.engine.search/search!` plus :history, the earlier positions of the
+  game (oldest first) for repetition detection."
+  [pos opts]
+  (let [r (search/search! (b/from-position pos (vec (:history opts []))) opts)]
+    (assoc r
+           :move (some-> (:move r) long decode-move)
+           :pv (mapv (fn [m] (decode-move (long m))) (:pv r)))))
+
+(defn search-async
+  "Run `search` on a daemon thread named clechecs-search and call `callback`
+  with the result on that thread. Returns a zero-argument function that cancels
+  the search; once it has been called the callback is never called. A :cancel
+  AtomicBoolean in opts is honoured too."
+  [pos opts callback]
+  (let [own (AtomicBoolean.)
+        given (:cancel opts)
+        flags (if given [own given] [own])
+        cancelled? (fn [] (boolean (some #(.get ^AtomicBoolean %) flags)))
+        body (fn []
+               (try
+                 (let [r (search pos (assoc opts :cancel flags))]
+                   (when-not (cancelled?) (callback r)))
+                 (catch Throwable t
+                   (.printStackTrace t))))]
+    (doto (Thread. ^Runnable body "clechecs-search")
+      (.setDaemon true)
+      (.start))
+    (fn [] (.set own true))))

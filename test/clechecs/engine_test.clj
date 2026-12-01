@@ -47,3 +47,58 @@
              "4k3/8/8/8/8/8/8/4RK2 w - - 0 1"
              "4k2K/8/8/8/8/8/8/4K3 w - - 0 1"]]
     (is (not (e/valid-position? (pos f))) f)))
+
+(deftest promo-nil-is-absent
+  (is (e/legal? p/start {:from 12 :to 28 :promo nil}))
+  (is (= (e/make-move p/start {:from 12 :to 28})
+         (e/make-move p/start {:from 12 :to 28 :promo nil}))))
+
+;; ---------------------------------------------------------------- search
+
+(def kiwi "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+
+(defn best [f opts] (e/search (p/parse-fen f) opts))
+(defn pv-mates? [f r] (= :checkmate (e/status (reduce e/make-move (p/parse-fen f) (:pv r)))))
+
+(deftest finds-mates
+  (let [f "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1" r (best f {:max-depth 4})]
+    (is (= {:from 0 :to 56} (:move r))) (is (= (- 30000 1) (:score r))))
+  (let [f "8/7k/R7/1R6/8/8/8/K7 w - - 0 1" r (best f {:max-depth 6})]
+    (is (= (- 30000 3) (:score r))) (is (pv-mates? f r)))
+  ;; The brief had 8/8/7k/R7/1R6/8/8/K7 here, but that is a mate in 2 (1. Rg4 Kh7
+  ;; 2. Rh5#); with the king on g6 it is a true mate in 3 (checked by brute force).
+  (let [f "8/8/6k1/R7/1R6/8/8/K7 w - - 0 1" r (best f {:max-depth 8})]
+    (is (= (- 30000 5) (:score r))) (is (pv-mates? f r)))
+  (is (= (- 30000 1) (:score (best "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1" {:max-depth 4})))))
+
+(deftest takes-free-material
+  (is (= {:from 28 :to 35} (:move (best "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1" {:max-depth 4})))))
+
+(deftest no-move-when-game-is-over
+  (is (nil? (:move (best "R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 1 1" {:max-depth 3})))))
+
+(deftest respects-time
+  (let [r (best kiwi {:time-ms 200})] (is (some? (:move r))) (is (< (:time-ms r) 400))))
+
+(deftest ^:slow mates-with-queen-and-with-rook
+  (doseq [f ["8/8/8/4k3/8/8/8/KQ6 w - - 0 1" "8/8/8/4k3/8/8/8/KR6 w - - 0 1"]]
+    (let [end (loop [pos (p/parse-fen f) hist [] n 0]
+                (if (or (not= :ongoing (e/status pos)) (= n 120)) pos
+                    (recur (e/make-move pos (:move (e/search pos {:time-ms 100 :history hist})))
+                           (conj hist pos) (inc n))))]
+      (is (= :checkmate (e/status end)) f))))
+
+(deftest cancels
+  (let [called (atom false)
+        cancel (e/search-async (p/parse-fen kiwi) {} (fn [_] (reset! called true)))]
+    (Thread/sleep 100) (cancel) (Thread/sleep 400)
+    (is (false? @called))
+    (is (not-any? #(= "clechecs-search" (.getName ^Thread %)) (keys (Thread/getAllStackTraces))))))
+
+(deftest async-delivers
+  (let [p (promise)] (e/search-async p/start {:max-depth 3} #(deliver p %))
+    (is (e/legal? p/start (:move (deref p 5000 nil))))))
+
+(deftest noise-is-seeded
+  (is (= (:move (best kiwi {:max-depth 2 :noise 80 :seed 7}))
+         (:move (best kiwi {:max-depth 2 :noise 80 :seed 7})))))
