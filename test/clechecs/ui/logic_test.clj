@@ -1,0 +1,262 @@
+(ns clechecs.ui.logic-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [clechecs.ui.logic :as l]
+            [clechecs.game :as g]
+            [clechecs.position :as p]
+            [clechecs.prefs :as prefs]))
+
+(defn run [state & events] (reduce (fn [[s fx] e] (let [[s' fx'] (l/step s e)] [s' (into fx fx')])) [state []] events))
+(defn fx-of [fx k] (filter #(= k (first %)) fx))
+(def s0 (l/init prefs/defaults))
+(def e2e4 {:type :board-move :from 12 :to 28})
+(deftest titles
+  (is (= "White's turn  –  Novice" (l/title s0)))
+  (let [[s] (run s0 e2e4)] (is (= "Black's turn  –  Novice  (1. e4)" (l/title s))))
+  (let [[s] (run s0 {:type :new-game :mode :human-vs-human} e2e4 {:type :animation-done}
+                 {:type :board-move :from 52 :to 36})]
+    (is (= "White's turn  (1. ... e5)" (l/title s)))))
+(deftest human-then-computer
+  (let [[s fx] (run s0 e2e4)]
+    (is (= 1 (count (fx-of fx :animate)))) (is (empty? (fx-of fx :think))) (is (:animating? s))
+    (let [[s fx] (run s {:type :animation-done})
+          [_ {:keys [search-id level]}] (first (fx-of fx :think))]
+      (is (:thinking? s)) (is (= :novice level))
+      (let [[s2 fx2] (run s {:type :engine-move :search-id search-id :move {:from 52 :to 36}})]
+        (is (= 2 (count (:moves (:game s2))))) (is (= 1 (count (fx-of fx2 :animate)))) (is (not (:thinking? s2))))
+      (testing "Review Focus 1: a stale reply is dropped"
+        (let [[s2 fx2] (run s {:type :undo})]
+          (is (= 1 (count (fx-of fx2 :cancel-search)))) (is (= 0 (count (:moves (:game s2)))))
+          (let [[s3 fx3] (run s2 {:type :engine-move :search-id search-id :move {:from 52 :to 36}})]
+            (is (= s2 s3)) (is (empty? fx3)))))
+      (testing "New Game while thinking cancels too"
+        (let [[_ fx2] (run s {:type :new-game :mode :human-vs-human})] (is (seq (fx-of fx2 :cancel-search))))))))
+(deftest moves-that-do-not-complete            ; Review Focus 3
+  (doseq [e [{:type :board-move :from 12 :to 12} {:type :board-move :from 12 :to 44}
+             {:type :board-move :from 52 :to 36} {:type :board-move :from 12 :to nil}]]
+    (let [[s fx] (run s0 e)] (is (= (:game s0) (:game s))) (is (= [[:snap-back]] fx))))
+  (let [promo (assoc s0 :game (g/new-game {:players {:white :human :black :human}
+                                           :start (p/parse-fen "4k3/P7/8/8/8/8/8/4K3 w - - 0 1")}))
+        [s fx] (run promo {:type :board-move :from 48 :to 56})]
+    (is (= [[:ask-promotion {:from 48 :to 56}]] fx)) (is (empty? (:moves (:game s))))
+    (let [[s2 fx2] (run s {:type :promotion-cancelled})]
+      (is (= (:game promo) (:game s2))) (is (= [[:snap-back]] fx2)) (is (nil? (:pending-promotion s2))))
+    (let [[s2] (run s {:type :promotion-chosen :piece :n})]
+      (is (= :wN (get-in (g/position (:game s2)) [:board 56]))))))
+(deftest edges                                 ; Review Focus 4
+  (is (= s0 (first (run s0 {:type :undo})))) (is (= s0 (first (run s0 {:type :redo}))))
+  (let [mate (assoc s0 :game (reduce #(g/play %1 (p/parse-uci %2)) (:game s0) ["f2f3" "e7e5" "g2g4" "d8h4"]))]
+    (is (= "0–1  –  Novice  (2. ... Qh4#)" (l/title mate)))
+    (is (= [[:snap-back]] (second (run mate {:type :board-move :from 12 :to 28}))))
+    (is (empty? (second (run mate {:type :hint}))))
+    (is (= 2 (count (:moves (:game (first (run mate {:type :undo}))))))))
+  (let [[_ fx] (run s0 {:type :new-game :mode :human-vs-human}
+                    {:type :board-move :from 13 :to 21} {:type :animation-done}
+                    {:type :board-move :from 52 :to 36} {:type :animation-done}
+                    {:type :board-move :from 14 :to 30} {:type :animation-done}
+                    {:type :board-move :from 59 :to 31} {:type :animation-done})]
+    (is (= [[:topple #{:white}]] (fx-of fx :topple)))))
+(deftest outside-input                         ; Review Focus 2
+  (doseq [t ["" "hello" "8/8/8/8/8/8/8/8 w - - 0 1" "4k3/8/8/8/8/8/8/4RK2 w - - 0 1"]]
+    (let [[s fx] (run s0 {:type :paste-fen :text t})]
+      (is (= (:game s0) (:game s))) (is (= [[:alert "That isn't a valid chess position."]] fx))))
+  (let [[s fx] (run s0 {:type :paste-fen :text "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1"})]
+    (is (= :wR (get-in (g/position (:game s)) [:board 0]))) (is (seq (fx-of fx :show-position))))
+  (is (= [[:alert "Couldn't read that PGN file."]] (second (run s0 {:type :open-pgn :text ""}))))
+  (is (= [[:alert "Couldn't read that PGN file. The problem is at move 2."]]
+         (second (run s0 {:type :open-pgn :text "1. e4 e5 2. Ke3"}))))
+  (let [[s] (run s0 {:type :open-pgn :text "1. e4 e5 2. Nf3 *"})] (is (= 3 (count (:moves (:game s)))))))
+(deftest modes-levels-view
+  (let [[s fx] (run s0 {:type :new-game :mode :computer-vs-black})]
+    (is (:flipped? s)) (is (seq (fx-of fx :set-flipped))) (is (seq (fx-of fx :think))))
+  (let [[s fx] (run s0 {:type :set-level :level :fierce})]
+    (is (= :fierce (get-in s [:prefs :level]))) (is (seq (fx-of fx :save-prefs))))
+  (is (= s0 (first (run s0 {:type :set-level :level :nope}))))
+  (is (seq (fx-of (second (run s0 {:type :hint})) :hint-search))))
+
+;; ---------------------------------------------------------------- beyond the brief
+
+(def hvh (first (run s0 {:type :new-game :mode :human-vs-human})))
+(defn bm [u] (assoc (p/parse-uci u) :type :board-move))
+(defn moves [s & us] (apply run s (mapcat (fn [u] [(bm u) {:type :animation-done}]) us)))
+(defn pasted [s fen] (first (run s {:type :paste-fen :text fen})))
+
+(deftest init-state
+  (is (= {:game (g/new-game {:players {:white :human :black :computer} :level :novice})
+          :mode :white-vs-computer :search-id 0 :thinking? false :animating? false
+          :pending-promotion nil :hint nil :hinting? false :flipped? false :prefs prefs/defaults}
+         s0))
+  (let [s (l/init (assoc prefs/defaults :mode :computer-vs-black :level :decent))]
+    (is (:flipped? s)) (is (= :decent (:level (:game s))))
+    (is (= {:white :computer :black :human} (:players (:game s))))))
+
+(deftest new-game-effects
+  (let [[s fx] (run s0 {:type :new-game :mode :computer-vs-black})
+        id (:search-id s)]
+    (is (= [[:set-flipped true]
+            [:show-position (:board p/start)]
+            [:think {:search-id id :level :novice
+                     :request {:pos p/start :history [] :moves-uci []}}]
+            [:save-prefs (assoc prefs/defaults :mode :computer-vs-black)]]
+           fx))
+    (is (= :computer-vs-black (get-in s [:prefs :mode]))) (is (:thinking? s)))
+  (is (= {:white :human :black :human} (:players (:game hvh))))
+  (is (= s0 (first (run s0 {:type :new-game :mode :sideways})))))
+
+(deftest animate-shapes
+  (testing "plain move and highlights"
+    (is (= [[:animate {:from 12 :to 28 :captured-sq nil :rook nil :promo nil}]
+            [:highlights {:last-move [12 28] :check nil :hint nil}]]
+           (second (run s0 e2e4)))))
+  (testing "en passant"
+    (let [[s] (moves hvh "e2e4" "a7a6" "e4e5" "d7d5")]
+      (is (= [:animate {:from 36 :to 43 :captured-sq 35 :rook nil :promo nil}]
+             (first (fx-of (second (run s (bm "e5d6"))) :animate))))))
+  (testing "castling both ways"
+    (let [s (pasted s0 "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")]
+      (is (= [:animate {:from 4 :to 6 :captured-sq nil :rook {:from 7 :to 5} :promo nil}]
+             (first (fx-of (second (run s (bm "e1g1"))) :animate))))
+      (is (= [:animate {:from 4 :to 2 :captured-sq nil :rook {:from 0 :to 3} :promo nil}]
+             (first (fx-of (second (run s (bm "e1c1"))) :animate))))))
+  (testing "capturing promotion"
+    (let [s (pasted hvh "1b2k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+          [s fx] (run s {:type :board-move :from 48 :to 57})]
+      (is (= [[:ask-promotion {:from 48 :to 57}]] fx))
+      (is (= [[:snap-back]] (second (run s (bm "e1e2")))))
+      (is (= [:animate {:from 48 :to 57 :captured-sq 57 :rook nil :promo :wQ}]
+             (first (fx-of (second (run s {:type :promotion-chosen :piece :q})) :animate))))
+      (is (= [s []] (run s {:type :promotion-chosen :piece :k})))
+      (is (= [hvh []] (run hvh {:type :promotion-chosen :piece :q})))
+      (is (= [hvh []] (run hvh {:type :promotion-cancelled}))))))
+
+(deftest check-highlight
+  (let [[_ fx] (moves hvh "e2e4" "f7f6" "d1h5")]
+    (is (= [:highlights {:last-move [3 39] :check 60 :hint nil}] (last (fx-of fx :highlights))))))
+
+(deftest hints
+  (let [[s fx] (run s0 {:type :hint})
+        [[_ {:keys [search-id pos history]}]] fx]
+    (is (= 1 (count fx))) (is (= search-id (:search-id s)))
+    (is (= p/start pos)) (is (= [] history))
+    (is (= [s []] (run s {:type :hint})) "a pending hint is not asked for twice")
+    (is (= [s []] (run s {:type :hint-result :search-id (dec search-id) :move {:from 12 :to 28}})))
+    (let [[s2 fx2] (run s {:type :hint-result :search-id search-id :move {:from 12 :to 28}})]
+      (is (= [12 28] (:hint s2)))
+      (is (= [[:highlights {:last-move nil :check nil :hint [12 28]}]] fx2))
+      (is (= [s2 []] (run s2 {:type :hint-result :search-id search-id :move {:from 6 :to 21}})))
+      (testing "a move clears the hint"
+        (let [[s3 fx3] (run s2 (bm "d2d4"))]
+          (is (nil? (:hint s3))) (is (empty? (fx-of fx3 :cancel-search)))
+          (is (= [[:highlights {:last-move [11 27] :check nil :hint nil}]] (fx-of fx3 :highlights))))))
+    (testing "a move while the hint is pending cancels it once"
+      (let [[s2 fx2] (run s e2e4)]
+        (is (= [:cancel-search] (first fx2))) (is (= 1 (count (fx-of fx2 :cancel-search))))
+        (is (= [s2 []] (run s2 {:type :hint-result :search-id search-id :move {:from 12 :to 28}})))))
+    (testing "undo or redo with nothing to undo leaves the pending hint alone"
+      (is (= [s []] (run s {:type :undo})))))
+  (testing "no hint while animating, or with the computer to move"
+    (let [[s] (run s0 e2e4)] (is (= [s []] (run s {:type :hint}))))
+    (let [[s] (run s0 {:type :new-game :mode :computer-vs-black})] (is (= [s []] (run s {:type :hint}))))))
+
+(deftest busy-board
+  (let [[thinking] (run s0 e2e4 {:type :animation-done})]
+    (is (= [thinking [[:snap-back]]] (run thinking (bm "d2d4"))))
+    (is (= [thinking [[:snap-back]]] (run thinking (bm "e7e5")))))
+  (let [[animating] (run s0 e2e4)]
+    (is (= [animating [[:snap-back]]] (run animating (bm "e7e5"))))
+    (let [[s fx] (run animating {:type :animation-done})]
+      (is (not (:animating? s))) (is (= 1 (count fx)))
+      (is (= [s []] (run s {:type :animation-done}))))))
+
+(deftest engine-replies
+  (let [[s fx] (run s0 e2e4 {:type :animation-done})
+        id (:search-id s)]
+    (is (= [:think {:search-id id :level :novice
+                    :request {:pos (g/position (:game s)) :history [p/start] :moves-uci ["e2e4"]}}]
+           (first (fx-of fx :think))))
+    (testing "an illegal reply is dropped"
+      (let [[s2 fx2] (run s {:type :engine-move :search-id id :move {:from 52 :to 20}})]
+        (is (= (assoc s :thinking? false) s2)) (is (empty? fx2))))
+    (is (= [s []] (run s {:type :engine-move :search-id (inc id) :move {:from 52 :to 36}})))
+    (is (= [hvh []] (run hvh {:type :engine-move :search-id 0 :move {:from 12 :to 28}})))))
+
+(deftest draw-topples-both
+  (let [s (pasted hvh "4k3/8/8/8/8/8/3p4/4K3 w - - 0 1")
+        [s fx] (run s (bm "e1d2"))]
+    (is (empty? (fx-of fx :topple)))
+    (is (= [[:topple #{:white :black}]] (second (run s {:type :animation-done}))))))
+
+(deftest paste-with-computer-to-move
+  (let [fen "4k3/8/8/8/8/8/8/R3K3 b Q - 0 1"
+        pos (p/parse-fen fen)
+        flipped (assoc s0 :flipped? true)
+        [s fx] (run flipped {:type :paste-fen :text (str "  " fen "\n")})]
+    (is (= [[:show-position (:board pos)]
+            [:think {:search-id (:search-id s) :level :novice
+                     :request {:pos pos :history [] :moves-uci nil}}]]
+           fx))
+    (is (:flipped? s)) (is (= :white-vs-computer (:mode s)))
+    (is (= {:white :human :black :computer} (:players (:game s))))
+    (testing "a valid paste while thinking cancels first"
+      (let [[_ fx2] (run s {:type :paste-fen :text fen})]
+        (is (= [:cancel-search] (first fx2))) (is (= 1 (count (fx-of fx2 :cancel-search))))))
+    (testing "an invalid paste while thinking changes nothing"
+      (is (= [s [[:alert "That isn't a valid chess position."]]] (run s {:type :paste-fen :text "x"}))))))
+
+(deftest open-pgn-ending-in-mate
+  (let [[s fx] (run (assoc s0 :flipped? true) {:type :open-pgn :text "1. f3 e5 2. g4 Qh4# 0-1"})]
+    (is (= [:show-position :highlights :topple] (mapv first fx)))
+    (is (= [:highlights {:last-move [59 31] :check 4 :hint nil}] (second fx)))
+    (is (= [:topple #{:white}] (last fx)))
+    (is (= {:white :human :black :computer} (:players (:game s))))
+    (is (= :novice (:level (:game s)))) (is (:flipped? s))))
+
+(deftest undo-redo
+  (let [[s] (run s0 e2e4 {:type :animation-done})
+        [s] (run s {:type :engine-move :search-id (:search-id s) :move {:from 52 :to 36}}
+                 {:type :animation-done})
+        [u ufx] (run s {:type :undo})]
+    (is (= 0 (count (:moves (:game u)))))
+    (is (= [[:show-position (:board p/start)] [:highlights {:last-move nil :check nil :hint nil}]] ufx))
+    (let [[r rfx] (run u {:type :redo})]
+      (is (= (:game s) (:game r)))
+      (is (= [[:show-position (:board (g/position (:game s)))]
+              [:highlights {:last-move [52 36] :check nil :hint nil}]]
+             rfx))
+      (is (= [r []] (run r {:type :redo})))))
+  (testing "undo back to the computer's turn asks it to think"
+    (let [[s] (run s0 {:type :new-game :mode :computer-vs-black})
+          [s] (run s {:type :engine-move :search-id (:search-id s) :move {:from 12 :to 28}}
+                   {:type :animation-done})
+          [u fx] (run s {:type :undo})]
+      (is (empty? (fx-of fx :cancel-search)))
+      (is (= [:show-position :highlights :think] (mapv first fx)))
+      (is (:thinking? u)))))
+
+(deftest view-and-prefs
+  (is (= [(assoc s0 :flipped? true) [[:set-flipped true]]] (run s0 {:type :flip})))
+  (is (= [s0 [[:reset-view]]] (run s0 {:type :reset-view})))
+  (let [[s fx] (run s0 {:type :window-resized :width 1400 :height 900})]
+    (is (= {:width 1400 :height 900} (get-in s [:prefs :window])))
+    (is (= [[:save-prefs (:prefs s)]] fx)))
+  (is (= [s0 []] (run s0 {:type :window-resized :width 1180 :height 860})))
+  (is (= [s0 []] (run s0 {:type :window-resized :width 0 :height 860})))
+  (let [[s fx] (run s0 {:type :set-level :level :fierce})]
+    (is (= :fierce (:level (:game s)))) (is (= [[:save-prefs (:prefs s)]] fx))
+    (is (= "White's turn  –  Fierce" (l/title s))))
+  (is (= [s0 []] (run s0 {:type :set-level :level :novice}))))
+
+(deftest targets-and-text
+  (is (= #{20 28} (l/targets s0 12)))
+  (is (= #{} (l/targets s0 52))) (is (= #{} (l/targets s0 28))) (is (= #{} (l/targets s0 nil)))
+  (is (= #{} (l/targets (first (run s0 e2e4)) 52)))
+  (is (= #{} (l/targets (first (run s0 {:type :new-game :mode :computer-vs-black})) 12)))
+  (is (= #{20 28} (l/targets hvh 12)))
+  (is (= "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" (l/fen-text s0)))
+  (let [text (l/pgn-text (first (run s0 e2e4)) "2026.11.30")]
+    (is (re-find #"\[Date \"2026.11.30\"\]" text)) (is (re-find #"1\. e4 \*" text)))
+  (is (= "½–½  (1. Kxd2)"
+         (l/title (first (run (pasted hvh "4k3/8/8/8/8/8/3p4/4K3 w - - 0 1") (bm "e1d2")))))))
+
+(deftest unknown-event
+  (is (= [s0 []] (run s0 {:type :dance})))
+  (is (= [s0 []] (run s0 {}))))

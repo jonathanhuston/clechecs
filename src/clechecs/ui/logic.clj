@@ -1,0 +1,292 @@
+(ns clechecs.ui.logic
+  "The whole behaviour of the app as one pure function: (step state event)
+  returns [state' effects]. No window, no threads, no files: the shell feeds
+  events in and carries the effects out, in order.
+
+  State: :game :mode :search-id :thinking? :animating? :pending-promotion
+  :hint :hinting? :flipped? :prefs. :hinting? is true while a hint search is
+  out; :search-id counts every search issued or invalidated, and replies
+  carrying any other id are dropped."
+  (:require [clojure.string :as str]
+            [clechecs.engine :as engine]
+            [clechecs.engine.levels :as levels]
+            [clechecs.game :as g]
+            [clechecs.notation :as n]
+            [clechecs.position :as p]
+            [clechecs.prefs :as prefs]))
+
+(def ^:private mode-players
+  {:white-vs-computer {:white :human :black :computer}
+   :computer-vs-black {:white :computer :black :human}
+   :human-vs-human {:white :human :black :human}})
+
+(def ^:private bad-fen "That isn't a valid chess position.")
+(def ^:private bad-pgn "Couldn't read that PGN file.")
+
+(defn init
+  "A new game in the saved mode and level."
+  [saved]
+  (let [saved (merge prefs/defaults saved)
+        mode (:mode saved)]
+    {:game (g/new-game {:players (mode-players mode) :level (:level saved)})
+     :mode mode
+     :search-id 0
+     :thinking? false
+     :animating? false
+     :pending-promotion nil
+     :hint nil
+     :hinting? false
+     :flipped? (= :computer-vs-black mode)
+     :prefs saved}))
+
+;; ---------------------------------------------------------------- queries
+
+(defn- colour-of [piece] (if (= \w (first (name piece))) :white :black))
+(defn- over? [s] (some? (g/result (:game s))))
+(defn- busy? [s] (boolean (or (:animating? s) (:thinking? s) (:pending-promotion s))))
+
+(defn- human-to-move? [s]
+  (= :human (get-in s [:game :players (g/turn (:game s))])))
+
+(defn- king-square [pos colour]
+  (let [king (if (= :white colour) :wK :bK)]
+    (first (keep-indexed #(when (= king %2) %1) (:board pos)))))
+
+(defn- highlights [s]
+  (let [game (:game s)
+        pos (g/position game)
+        m (g/last-move game)]
+    {:last-move (when m [(:from m) (:to m)])
+     :check (when (engine/in-check? pos) (king-square pos (:turn pos)))
+     :hint (:hint s)}))
+
+(defn- animation
+  "The :animate payload for move m played from pos."
+  [pos {:keys [from to promo]}]
+  (let [board (:board pos)
+        piece (board from)
+        pawn? (#{:wP :bP} piece)]
+    {:from from
+     :to to
+     :captured-sq (cond
+                    (board to) to
+                    (and pawn? (not= (mod from 8) (mod to 8))) (+ (* 8 (quot from 8)) (mod to 8)))
+     :rook (when (and (#{:wK :bK} piece) (= 2 (abs (- to from))))
+             (if (> to from)
+               {:from (+ from 3) :to (+ from 1)}
+               {:from (- from 4) :to (- from 1)}))
+     :promo (when promo
+              (keyword (str (subs (name piece) 0 1) (str/upper-case (name promo)))))}))
+
+;; ---------------------------------------------------------------- [state effects] steps
+
+(defn- cancel-pending
+  "Invalidate a running search or pending hint, emitting one :cancel-search."
+  [[s fx :as sf]]
+  (if (or (:thinking? s) (:hinting? s))
+    [(-> s (update :search-id inc) (assoc :thinking? false :hinting? false))
+     (conj fx [:cancel-search])]
+    sf))
+
+(defn- think [[s fx]]
+  (let [id (inc (:search-id s))
+        game (:game s)]
+    [(assoc s :search-id id :thinking? true)
+     (conj fx [:think {:search-id id
+                       :level (:level game)
+                       :request {:pos (g/position game)
+                                 :history (g/history game)
+                                 :moves-uci (g/moves-uci game)}}])]))
+
+(defn- think-if-due [[s _ :as sf]]
+  (if (g/computer-to-move? (:game s)) (think sf) sf))
+
+(defn- topple [[s fx :as sf]]
+  (if-let [{:keys [outcome]} (g/result (:game s))]
+    [s (conj fx [:topple (case outcome
+                           :white #{:black}
+                           :black #{:white}
+                           :draw #{:white :black})])]
+    sf))
+
+(defn- show-game
+  "Replace the game outright: cancel any search, show the board, topple the
+  kings of a finished game, and let the computer think if it is to move."
+  [sf game]
+  (let [[s fx] (cancel-pending sf)]
+    (-> [(assoc s :game game :thinking? false :animating? false
+                :pending-promotion nil :hint nil :hinting? false)
+         (conj fx [:show-position (:board (g/position game))])]
+        topple
+        think-if-due)))
+
+(defn- play-move
+  "Play a legal move with animation, or nil if game/play refuses it."
+  [[s fx] move]
+  (let [game (:game s)]
+    (when-let [game' (g/play game move)]
+      [(assoc s :game game' :animating? true :hint nil :pending-promotion nil)
+       (conj fx [:animate (animation (g/position game) move)])])))
+
+(defn- accept-human [s move]
+  (if (g/play (:game s) move)
+    (play-move (cancel-pending [s []]) move)
+    [(assoc s :pending-promotion nil) [[:snap-back]]]))
+
+(defn- with-highlights
+  "Add [:highlights …] after the board effect when any highlight changed."
+  [before [s fx]]
+  (let [h (highlights s)]
+    (if (= h (highlights before))
+      [s fx]
+      (let [i (first (keep-indexed #(when (#{:animate :show-position} (first %2)) %1) fx))
+            at (if i (inc i) (count fx))]
+        [s (-> (subvec fx 0 at) (conj [:highlights h]) (into (subvec fx at)))]))))
+
+;; ---------------------------------------------------------------- events
+
+(defmulti ^:private handle (fn [_ event] (:type event)))
+
+(defmethod handle :default [s _] [s []])
+
+(defmethod handle :new-game [s {:keys [mode]}]
+  (let [mode (or mode (:mode s))]
+    (if-let [players (mode-players mode)]
+      (let [flipped? (= :computer-vs-black mode)
+            prefs' (assoc (:prefs s) :mode mode)
+            [s' fx] (cancel-pending [s []])
+            [s' fx] (show-game [(assoc s' :mode mode :flipped? flipped? :prefs prefs')
+                                (conj fx [:set-flipped flipped?])]
+                               (g/new-game {:players players :level (get-in s [:prefs :level])}))]
+        [s' (cond-> fx (not= prefs' (:prefs s)) (conj [:save-prefs prefs']))])
+      [s []])))
+
+(defmethod handle :board-move [s {:keys [from to]}]
+  (if (or (busy? s) (over? s) (not (human-to-move? s)) (not (int? from)) (not (int? to)))
+    [s [[:snap-back]]]
+    (let [ms (filter #(and (= from (:from %)) (= to (:to %)))
+                     (engine/legal-moves (g/position (:game s))))]
+      (cond
+        (some #(nil? (:promo %)) ms) (accept-human s {:from from :to to})
+        (seq ms) [(assoc s :pending-promotion {:from from :to to})
+                  [[:ask-promotion {:from from :to to}]]]
+        :else [s [[:snap-back]]]))))
+
+(defmethod handle :promotion-chosen [s {:keys [piece]}]
+  (let [{:keys [from to]} (:pending-promotion s)]
+    (if (and from (#{:q :r :b :n} piece))
+      (accept-human (assoc s :pending-promotion nil) {:from from :to to :promo piece})
+      [s []])))
+
+(defmethod handle :promotion-cancelled [s _]
+  (if (:pending-promotion s)
+    [(assoc s :pending-promotion nil) [[:snap-back]]]
+    [s []]))
+
+(defmethod handle :animation-done [s _]
+  (if (:animating? s)
+    (let [sf [(assoc s :animating? false) []]]
+      (if (over? s) (topple sf) (think-if-due sf)))
+    [s []]))
+
+(defmethod handle :engine-move [s {:keys [search-id move]}]
+  (if (and (:thinking? s) (= search-id (:search-id s)))
+    (let [sf [(assoc s :thinking? false) []]]
+      (or (play-move sf move) sf))
+    [s []]))
+
+(defmethod handle :hint [s _]
+  (if (or (busy? s) (over? s) (not (human-to-move? s)) (:hinting? s) (:hint s))
+    [s []]
+    (let [id (inc (:search-id s))
+          game (:game s)]
+      [(assoc s :search-id id :hinting? true)
+       [[:hint-search {:search-id id :pos (g/position game) :history (g/history game)}]]])))
+
+(defmethod handle :hint-result [s {:keys [search-id move]}]
+  (if (and (:hinting? s) (= search-id (:search-id s)))
+    [(assoc s :hinting? false :hint (when move [(:from move) (:to move)])) []]
+    [s []]))
+
+(defn- rewind [s f]
+  (let [game' (f (:game s))]
+    (if (= game' (:game s))
+      [s []]
+      (show-game [s []] game'))))
+
+(defmethod handle :undo [s _] (rewind s g/undo-turn))
+(defmethod handle :redo [s _] (rewind s g/redo-turn))
+
+(defmethod handle :set-level [s {:keys [level]}]
+  (let [s' (-> s (assoc-in [:prefs :level] level) (assoc-in [:game :level] level))]
+    (if (and (levels/level level) (not= s s'))
+      [s' (if (not= (:prefs s) (:prefs s')) [[:save-prefs (:prefs s')]] [])]
+      [s []])))
+
+(defmethod handle :flip [s _]
+  (let [b (not (:flipped? s))]
+    [(assoc s :flipped? b) [[:set-flipped b]]]))
+
+(defmethod handle :reset-view [s _] [s [[:reset-view]]])
+
+(defmethod handle :window-resized [s {:keys [width height]}]
+  (let [s' (assoc-in s [:prefs :window] {:width width :height height})]
+    (if (and (pos-int? width) (pos-int? height) (not= s s'))
+      [s' [[:save-prefs (:prefs s')]]]
+      [s []])))
+
+(defn- new-from [s game]
+  (assoc game :players (mode-players (:mode s)) :level (:level (:game s))))
+
+(defmethod handle :paste-fen [s {:keys [text]}]
+  (let [pos (when (string? text) (p/parse-fen (str/trim text)))]
+    (if (and pos (engine/valid-position? pos))
+      (show-game [s []] (new-from s (g/new-game {:start pos})))
+      [s [[:alert bad-fen]]])))
+
+(defmethod handle :open-pgn [s {:keys [text]}]
+  (let [parsed (try (n/parse-pgn text) (catch Exception e e))]
+    (if (instance? Exception parsed)
+      (let [ply (:ply (ex-data parsed))]
+        [s [[:alert (str bad-pgn (when (and (int? ply) (pos? ply))
+                                   (str " The problem is at move " (quot (inc ply) 2) ".")))]]])
+      (show-game [s []] (new-from s parsed)))))
+
+(defn step
+  "[state' effects] after event; effects are vectors in the order to carry them out."
+  [s event]
+  (with-highlights s (handle s event)))
+
+;; ---------------------------------------------------------------- views
+
+(defn title
+  "Window title: whose turn or the result, the level when a computer plays,
+  and the last move."
+  [s]
+  (let [game (:game s)
+        status (if-let [{:keys [outcome]} (g/result game)]
+                 (case outcome :white "1–0" :black "0–1" :draw "½–½")
+                 (str (if (= :white (g/turn game)) "White" "Black") "'s turn"))
+        level (when (some #{:computer} (vals (:players game)))
+                (str "  –  " (:name (levels/level (:level game)))))
+        m (g/last-move game)
+        move (when m
+               (let [before (peek (g/history game))]
+                 (str "  (" (:fullmove before)
+                      (if (= :white (:turn before)) ". " ". ... ")
+                      (n/san before m) ")")))]
+    (str status level move)))
+
+(defn fen-text [s] (p/fen (g/position (:game s))))
+
+(defn pgn-text [s date] (n/pgn (:game s) date))
+
+(defn targets
+  "Legal destination squares for the piece on from, when a human may move it now."
+  [s from]
+  (let [pos (g/position (:game s))
+        piece (when (int? from) (get (:board pos) from))]
+    (if (and piece (= (:turn pos) (colour-of piece)) (human-to-move? s)
+             (not (over? s)) (not (busy? s)))
+      (into #{} (comp (filter #(= from (:from %))) (map :to)) (engine/legal-moves pos))
+      #{})))
