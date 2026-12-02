@@ -32,7 +32,7 @@ To build a double-clickable app that needs no Java installed:
 clojure -Srepro -T:build package
 ```
 
-This makes `target/dist/Cléchecs.app`, about 91 MB with a trimmed Java runtime inside. The app is not notarised, so on another Mac its first launch has to be allowed in System Settings → Privacy & Security.
+This makes `target/dist/Cléchecs.app`, about 91 MB with a trimmed Java runtime inside. An app built this way is signed only for the Mac that built it: on another Mac its first launch has to be allowed in System Settings → Privacy & Security. [Releasing](#releasing) describes how to make one that opens anywhere.
 
 ## Playing
 
@@ -133,6 +133,18 @@ clojure -Srepro -M:dev -m clechecs.demo app /tmp/shots
 ```
 
 The scenario names are listed at the top of `dev/clechecs/demo.clj`.
+
+## Releasing
+
+To make an app that opens on other Macs without a warning, it has to be signed with an Apple Developer ID and notarised by Apple. With a "Developer ID Application" certificate in the keychain, and notary credentials stored once with `xcrun notarytool store-credentials <profile>`:
+
+```sh
+clojure -Srepro -T:build release \
+  :identity '"Developer ID Application: Your Name (TEAMID)"' \
+  :notary-profile '"<profile>"'
+```
+
+This signs the app and the JavaFX libraries inside its jar, sends it to Apple, staples the ticket that comes back, and leaves `target/dist/Clechecs-<version>-mac-arm64.zip` ready to publish.
 
 ## Things worth knowing before changing it
 

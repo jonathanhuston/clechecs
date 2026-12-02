@@ -1,6 +1,7 @@
 (ns build
   "Packaging: `clojure -Srepro -T:build package` makes target/dist/Cléchecs.app.
-  Other entry points: clean, uber, icon."
+  Other entry points: clean, uber, icon, and release (a signed, notarised app and its zip;
+  see `release`)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.build.api :as b]))
@@ -78,33 +79,54 @@
       (binding [*out* *err*] (println (first cmd) "failed with exit code" code))
       (System/exit code))))
 
+(defn- sign-natives-in-jar!
+  "Sign the native libraries inside the uberjar with `identity`. Apple's notary service looks
+  inside jars, and rejects an app whose jar holds unsigned libraries (JavaFX ships eight)."
+  [identity]
+  (let [dir "target/natives"]
+    (b/delete {:path dir})
+    (run-tool! ["unzip" "-q" "-o" jar-file "*.dylib" "-d" dir])
+    (let [libs (->> (file-seq (io/file dir)) (filter #(str/ends-with? (.getName ^java.io.File %) ".dylib")))]
+      (doseq [^java.io.File lib libs]
+        (run-tool! ["codesign" "--force" "--timestamp" "--options" "runtime" "--sign" identity (str lib)]))
+      (run-tool! ["jar" "--update" "--file" jar-file "-C" dir "."])
+      (println "signed" (count libs) "native libraries inside" jar-file))))
+
 ;; package/resources/Info.plist is jpackage's own app plist template with two changes: the
 ;; NSMicrophoneUsageDescription entry is removed (a chess app never records), and CFBundleName and
 ;; CFBundleDisplayName are spelled out as "Cléchecs" (see `launcher-name` above).
-(defn package [_]
+(defn package
+  "Build target/dist/Cléchecs.app. With `:identity` (a \"Developer ID Application: Name (TEAM)\"
+  certificate in the keychain) the app and the native libraries in its jar are signed with it,
+  with the hardened runtime, ready for notarisation; without it the app is ad-hoc signed, which
+  is enough to run it on the Mac that built it."
+  [{:keys [identity]}]
   (clean nil)
   (uber nil)
+  (when identity (sign-natives-in-jar! identity))
   (when-not (.exists (io/file icon-file)) (icon nil))
   (b/delete {:path input-dir})
   (b/copy-file {:src jar-file :target (str input-dir "/clechecs.jar")})
   (b/delete {:path (str dist-dir "/" app-name ".app")})
   (b/delete {:path (str dist-dir "/" launcher-name ".app")})
   (run-tool!
-   ["jpackage" "--type" "app-image"
-    "--name" launcher-name
-    "--app-version" version
-    "--mac-package-identifier" bundle-id
-    "--copyright" "© 2026 Jonathan Huston"
-    "--icon" icon-file
-    "--input" input-dir
-    "--main-jar" "clechecs.jar"
-    "--main-class" "clechecs.main"
-    "--mac-app-category" "board-games"
-    "--java-options" "--enable-native-access=ALL-UNNAMED"
-    "--java-options" "-Dprism.order=es2"
-    "--resource-dir" "package/resources"
-    "--add-modules" modules
-    "--dest" dist-dir])
+   (into ["jpackage" "--type" "app-image"
+          "--name" launcher-name
+          "--app-version" version
+          "--mac-package-identifier" bundle-id
+          "--copyright" "© 2026 Jonathan Huston"
+          "--icon" icon-file
+          "--input" input-dir
+          "--main-jar" "clechecs.jar"
+          "--main-class" "clechecs.main"
+          "--mac-app-category" "board-games"
+          "--java-options" "--enable-native-access=ALL-UNNAMED"
+          "--java-options" "-Dprism.order=es2"
+          "--resource-dir" "package/resources"
+          "--add-modules" modules
+          "--dest" dist-dir]
+         (when identity ["--mac-sign" "--mac-app-image-sign-identity" identity
+                         "--mac-entitlements" "package/entitlements.plist"])))
   (let [built (io/file dist-dir (str launcher-name ".app"))
         app (io/file dist-dir (str app-name ".app"))]
     (when-not (.renameTo built app)
@@ -116,4 +138,50 @@
     (.setLastModified app (System/currentTimeMillis))
     ;; The finished bundle's signature must verify, or macOS on another Mac may call the app damaged.
     (run-tool! ["codesign" "--verify" "--deep" "--strict" (str app)])
-    (println "built" (str app))))
+    (println "built" (str app))
+    app))
+
+(defn- tool-output
+  "Run a command, echo what it prints, and return [exit-code output]."
+  [cmd]
+  (println (str/join " " (map #(if (re-find #"\s" %) (pr-str %) %) cmd)))
+  (let [p (-> (ProcessBuilder. ^java.util.List cmd) (.redirectErrorStream true) (.start))
+        out (slurp (.getInputStream p))
+        code (.waitFor p)]
+    (print out) (flush)
+    [code out]))
+
+(defn- zip-app! [app zip]
+  (b/delete {:path (str zip)})
+  ;; ditto keeps the bundle's symbolic links and signature intact; plain zip does not
+  (run-tool! ["ditto" "-c" "-k" "--keepParent" (str app) (str zip)]))
+
+(defn release
+  "A signed, notarised app and the zip to publish:
+     clojure -Srepro -T:build release :identity '\"Developer ID Application: Name (TEAM)\"' :notary-profile '\"profile\"'
+  `:identity` is a Developer ID Application certificate in the keychain. `:notary-profile` names
+  credentials stored once with `xcrun notarytool store-credentials <profile>`. The app is signed
+  (see `package`), sent to Apple's notary service, and has the resulting ticket stapled to it, so
+  that it opens on other Macs without a warning. Leaves target/dist/Cléchecs.app and
+  target/dist/Clechecs-<version>-mac-arm64.zip."
+  [{:keys [identity notary-profile] :as opts}]
+  (when-not (and identity notary-profile)
+    (binding [*out* *err*] (println "release needs :identity and :notary-profile (see its docstring)"))
+    (System/exit 2))
+  (let [app (package opts)
+        zip (io/file dist-dir (str launcher-name "-" version "-mac-arm64.zip"))]
+    (zip-app! app zip)
+    (let [[code out] (tool-output ["xcrun" "notarytool" "submit" (str zip)
+                                   "--keychain-profile" notary-profile "--wait"])
+          id (second (re-find #"(?m)^\s*id: (\S+)" out))]
+      (when-not (and (zero? code) (re-find #"(?m)^\s*status: Accepted" out))
+        ;; the service's log names each file it objected to
+        (when id (tool-output ["xcrun" "notarytool" "log" id "--keychain-profile" notary-profile]))
+        (binding [*out* *err*] (println "notarisation was not accepted"))
+        (System/exit 1)))
+    (run-tool! ["xcrun" "stapler" "staple" (str app)])
+    ;; the zip must hold the stapled app, so make it again
+    (zip-app! app zip)
+    ;; Gatekeeper's own verdict on the finished app: exits non-zero unless it would be allowed to run
+    (run-tool! ["spctl" "--assess" "--type" "execute" "-vv" (str app)])
+    (println "release ready:" (str zip))))
