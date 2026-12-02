@@ -16,7 +16,9 @@ A chess program for the Mac, written in [Clojure](https://clojure.org) with [clj
 
 ## Getting it running
 
-You need an Apple-silicon Mac, a JDK (it is developed with OpenJDK 27, which includes `jpackage`) and the [Clojure CLI](https://clojure.org/guides/install_clojure).
+**To play**, download the app from the [latest release](https://github.com/jonathanhuston/clechecs/releases/latest), unzip it, and drag Cléchecs to your Applications folder. It needs an Apple-silicon Mac and nothing else: no Java, and no security warning, since the app is signed and notarised.
+
+**To run it from source**, you need an Apple-silicon Mac, a JDK (it is developed with OpenJDK 27, which includes `jpackage`) and the [Clojure CLI](https://clojure.org/guides/install_clojure).
 
 ```sh
 git clone https://github.com/jonathanhuston/clechecs.git
