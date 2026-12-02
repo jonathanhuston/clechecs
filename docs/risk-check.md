@@ -85,6 +85,19 @@ Trimmed variant, also tested and working: adding
 (the list `jdeps --ignore-missing-deps --print-module-deps --multi-release 27 app.jar`
 printed) gives **89 MB**. Recheck the list once the real app exists.
 
+**Accented names inside the bundle (found 2026-12-01, after the first full build):** with
+`jpackage --name Cléchecs` the launcher, icon and config files inside the bundle carry the accent
+(`Contents/MacOS/Cléchecs`, `Resources/Cléchecs.icns`, `app/Cléchecs.cfg`). macOS then fails to
+verify the code signature (`codesign --verify`: "a sealed resource is missing or invalid", although
+every sealed file is present with a matching hash) and shows the generic application icon. Building
+the same bundle with `--name Clechecs` verifies and shows the icon; renaming only the bundle
+*folder* to `Cléchecs.app` afterwards keeps both working. So `build.clj` builds `Clechecs.app`,
+renames it, and takes the visible name from `CFBundleName`/`CFBundleDisplayName` in
+`package/resources/Info.plist`. The spike's "Pass" for check 3 above did not test the signature or
+the icon. Finder can also show a freshly built bundle as "Zero bytes": it caches a folder's size
+against the folder's modification date, which jpackage leaves at the moment the bundle was empty;
+`build.clj` gives the finished bundle a fresh date.
+
 **Accented name and `pgrep`:** the `.app` directory is stored as NFC (`é` = one code
 point), but the process launched through `open` has an NFD path (`e` + combining
 accent). So `pgrep -f Cléchecs` typed normally finds **nothing**; it is found with

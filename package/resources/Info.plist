@@ -17,7 +17,9 @@
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>DEPLOY_BUNDLE_NAME</string>
+  <string>Cléchecs</string>
+  <key>CFBundleDisplayName</key>
+  <string>Cléchecs</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

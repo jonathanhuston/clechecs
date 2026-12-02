@@ -6,6 +6,14 @@
             [clojure.tools.build.api :as b]))
 
 (def app-name "Cléchecs")
+;; Every file INSIDE the bundle is named in plain ASCII. With the accent in the launcher, icon and
+;; config file names (what `jpackage --name Cléchecs` produces), macOS fails to verify the bundle's
+;; code signature ("a sealed resource is missing or invalid") and shows the generic icon instead of
+;; ours. An accent in the bundle folder's own name is harmless, so jpackage builds Clechecs.app and
+;; `package` renames it. The name people see (menu bar, Dock, Finder) comes from CFBundleName and
+;; CFBundleDisplayName in package/resources/Info.plist, which spell it "Cléchecs": keep those two
+;; strings equal to `app-name`.
+(def launcher-name "Clechecs")
 (def version "1.0.0")
 (def bundle-id "com.jonathanhuston.clechecs")
 (def class-dir "target/classes")
@@ -60,16 +68,19 @@
       (binding [*out* *err*] (println "icon generation failed"))
       (System/exit 1))))
 
-(defn- run-jpackage! [cmd]
+(defn- run-tool!
+  "Print and run an external command; a non-zero exit ends the build with that code."
+  [cmd]
   (println (str/join " " (map #(if (re-find #"\s" %) (pr-str %) %) cmd)))
   (let [p (-> (ProcessBuilder. ^java.util.List cmd) (.inheritIO) (.start))
         code (.waitFor p)]
     (when-not (zero? code)
-      (binding [*out* *err*] (println "jpackage failed with exit code" code))
+      (binding [*out* *err*] (println (first cmd) "failed with exit code" code))
       (System/exit code))))
 
-;; package/resources/Info.plist is jpackage's own app plist template with the
-;; NSMicrophoneUsageDescription entry removed (a chess app never records); all other keys are unchanged.
+;; package/resources/Info.plist is jpackage's own app plist template with two changes: the
+;; NSMicrophoneUsageDescription entry is removed (a chess app never records), and CFBundleName and
+;; CFBundleDisplayName are spelled out as "Cléchecs" (see `launcher-name` above).
 (defn package [_]
   (clean nil)
   (uber nil)
@@ -77,9 +88,10 @@
   (b/delete {:path input-dir})
   (b/copy-file {:src jar-file :target (str input-dir "/clechecs.jar")})
   (b/delete {:path (str dist-dir "/" app-name ".app")})
-  (run-jpackage!
+  (b/delete {:path (str dist-dir "/" launcher-name ".app")})
+  (run-tool!
    ["jpackage" "--type" "app-image"
-    "--name" app-name
+    "--name" launcher-name
     "--app-version" version
     "--mac-package-identifier" bundle-id
     "--copyright" "© 2026 Jonathan Huston"
@@ -93,4 +105,15 @@
     "--resource-dir" "package/resources"
     "--add-modules" modules
     "--dest" dist-dir])
-  (println "built" (str dist-dir "/" app-name ".app")))
+  (let [built (io/file dist-dir (str launcher-name ".app"))
+        app (io/file dist-dir (str app-name ".app"))]
+    (when-not (.renameTo built app)
+      (binding [*out* *err*] (println "could not rename" (str built) "to" (str app)))
+      (System/exit 1))
+    ;; jpackage creates the bundle folder and then fills its subfolders, so the folder's own
+    ;; modification date stays at the moment it was empty. Finder caches a folder's size against
+    ;; that date and can go on showing "Zero bytes" for good; a fresh date makes it measure again.
+    (.setLastModified app (System/currentTimeMillis))
+    ;; The finished bundle's signature must verify, or macOS on another Mac may call the app damaged.
+    (run-tool! ["codesign" "--verify" "--deep" "--strict" (str app)])
+    (println "built" (str app))))
