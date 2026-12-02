@@ -63,9 +63,8 @@ Things that would make this a failure even if it technically works:
   solid opaque silhouette on a fully transparent background, with about 1–2 %
   semi-transparent edge pixels and no interior holes. Black pieces are black fill
   with white linework; white pieces are white fill with black linework.
-- The project lives in `/Users/jonathanhuston/Claude/developer/clechecs` (empty
-  today). It must be its own git repository (**my call**) — the enclosing git root is
-  currently the home directory.
+- The project lives in its own `clechecs` folder (empty today), beside the
+  `Diamond Chess` folder. It must be its own git repository (**my call**).
 
 ## 6. What the app does
 

@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Everything in the main plan's Global Constraints still holds, with its amendments: always `clojure -Srepro …`; fast tests `clojure -Srepro -M:test -e :slow`, full `clojure -Srepro -M:test`; JavaFX JVMs run with `--enable-native-access=ALL-UNNAMED` and `-Dprism.order=es2` (the `:run`, `:dev`, `:test` aliases and `clechecs.main` see to it); nothing outside `clechecs.engine.*` touches engine internals; all rules of behaviour live in `clechecs.ui.logic`, never in `clechecs.ui.app`.
-- Work on branch `build` in `/Users/jonathanhuston/Claude/developer/clechecs`.
+- Work on branch `build`, from the repository root.
 - The source PNGs in `resources/clechecs/pieces/` are not modified.
 - With both new toggles at their defaults (Show Highlights on, Touch-Move off) and outside Computer vs. Computer, the app behaves exactly as before; every existing test stays unaltered and green.
 - Preferences written by the first build (without the new keys) load with the new keys at their defaults.

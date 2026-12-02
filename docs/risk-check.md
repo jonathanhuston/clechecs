@@ -39,8 +39,8 @@ The `:deps` map that worked, with web and media excluded:
   (The snapshot was written to PNG without `javafx-swing`: copy the `WritableImage`'s
   `getArgb` pixels into a `java.awt.image.BufferedImage` and use `ImageIO`.)
 - tools.build for the uberjar: `io.github.clojure/tools.build {:mvn/version "0.10.10"}`.
-- Watch out: Jonathan's `~/.clojure/deps.edn` adds top-level deps (rebel-readline,
-  ClojureScript) to every project. The spike used `clojure -Srepro` to keep them out.
+- Watch out: a user-level `~/.clojure/deps.edn` can add top-level deps to every
+  project, and did on the build machine. The spike used `clojure -Srepro` to keep them out.
   The tools.build `create-basis {:project "deps.edn"}` uberjar did not include them.
 
 ## JVM flags and warnings

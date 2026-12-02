@@ -1,0 +1,11 @@
+theme: jekyll-theme-hacker
+title: Cléchecs
+description: A chess program for the Mac, in Clojure, with hand-drawn pieces standing on a 3D board
+exclude:
+  - src
+  - test
+  - dev
+  - resources
+  - package
+  - build.clj
+  - deps.edn
