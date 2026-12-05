@@ -18,6 +18,8 @@ A chess program for the Mac and Linux, written in [Clojure](https://clojure.org)
 
 **To play**, download the app from the [latest release](https://github.com/jonathanhuston/clechecs/releases/latest), unzip it, and drag Cléchecs to your Applications folder. It needs an Apple-silicon Mac and nothing else: no Java, and no security warning, since the app is signed and notarised.
 
+For Linux (x86-64) the same release has a zip too: unzip it anywhere and run `Clechecs/bin/Clechecs`. It needs no Java either.
+
 **To run it from source**, you need an Apple-silicon Mac or a Linux machine, a JDK (it is developed with OpenJDK 27, which includes `jpackage`) and the [Clojure CLI](https://clojure.org/guides/install_clojure).
 
 ```sh
@@ -157,6 +159,8 @@ clojure -Srepro -T:build release \
 ```
 
 This signs the app and the JavaFX libraries inside its jar, sends it to Apple, staples the ticket that comes back, and leaves `target/dist/Clechecs-<version>-mac-arm64.zip` ready to publish.
+
+On Linux there is nothing to sign: `clojure -Srepro -T:build release` packages the app and leaves `target/dist/Clechecs-<version>-linux-x64.zip`. Unzipped anywhere, `Clechecs/bin/Clechecs` starts it.
 
 ## Things worth knowing before changing it
 

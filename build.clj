@@ -2,8 +2,8 @@
   "Packaging: `clojure -Srepro -T:build package` makes target/dist/Cléchecs.app on a Mac and
   the folder target/dist/Clechecs (launcher: bin/Clechecs) on Linux.
   Other entry points: clean, uber, icon, install (Linux: put the packaged app in the home folder
-  with a desktop entry; see `install`) and release (Mac: a signed, notarised app and its zip;
-  see `release`)."
+  with a desktop entry; see `install`) and release (the zip to publish: on a Mac of a signed,
+  notarised app, on Linux of the packaged folder; see `release`)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.build.api :as b]))
@@ -265,7 +265,22 @@
   ;; ditto keeps the bundle's symbolic links and signature intact; plain zip does not
   (run-tool! ["ditto" "-c" "-k" "--keepParent" (str app) (str zip)]))
 
-(defn release
+(defn- release-linux
+  "Package the app and zip its folder as target/dist/Clechecs-<version>-linux-<arch>.zip.
+  Unzipped anywhere, Clechecs/bin/Clechecs starts it; nothing is signed."
+  []
+  (let [app  (package nil)
+        arch (get {"amd64" "x64" "x86_64" "x64" "aarch64" "arm64"}
+                  (System/getProperty "os.arch") (System/getProperty "os.arch"))
+        zip  (.getAbsoluteFile (io/file dist-dir (str launcher-name "-" version "-linux-" arch ".zip")))]
+    (b/delete {:path (str zip)})
+    ;; run inside target/dist so that the archive holds Clechecs/..., not target/dist/Clechecs/...;
+    ;; zip records the launcher's and the runtime's executable bits, and -y keeps symbolic links
+    (run-tool! ["sh" "-c" (str "cd " (pr-str (str (.getParentFile zip)))
+                               " && zip -q -r -y " (pr-str (str zip)) " " launcher-name)])
+    (println "release ready:" (str zip))))
+
+(defn- release-mac
   "A signed, notarised app and the zip to publish:
      clojure -Srepro -T:build release :identity '\"Developer ID Application: Name (TEAM)\"' :notary-profile '\"profile\"'
   `:identity` is a Developer ID Application certificate in the keychain. `:notary-profile` names
@@ -274,9 +289,6 @@
   that it opens on other Macs without a warning. Leaves target/dist/Cléchecs.app and
   target/dist/Clechecs-<version>-mac-arm64.zip."
   [{:keys [identity notary-profile] :as opts}]
-  (when-not mac?
-    (binding [*out* *err*] (println "release signs and notarises for the Mac, so it runs only on one"))
-    (System/exit 2))
   (when-not (and identity notary-profile)
     (binding [*out* *err*] (println "release needs :identity and :notary-profile (see its docstring)"))
     (System/exit 2))
@@ -297,3 +309,15 @@
     ;; Gatekeeper's own verdict on the finished app: exits non-zero unless it would be allowed to run
     (run-tool! ["spctl" "--assess" "--type" "execute" "-vv" (str app)])
     (println "release ready:" (str zip))))
+
+(defn release
+  "The archive to publish, for the machine this runs on. On a Mac, a signed and notarised app
+  and its zip, which needs `:identity` and `:notary-profile` (see `release-mac`). On Linux,
+  `clojure -Srepro -T:build release` zips the packaged folder (see `release-linux`)."
+  [opts]
+  (cond
+    mac? (release-mac opts)
+    linux? (release-linux)
+    :else (do (binding [*out* *err*]
+                (println "release knows macOS and Linux, not" (System/getProperty "os.name")))
+              (System/exit 2))))
