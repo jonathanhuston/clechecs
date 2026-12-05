@@ -573,8 +573,24 @@
     {:width (max 900 (min (long width) (long (.getWidth vb))))
      :height (max 640 (min (long height) (long (.getHeight vb))))}))
 
+(defn- name-application!
+  "On Linux, give the toolkit the application's name, which becomes the window class
+  (WM_CLASS) of every window opened after this. A desktop finds a running window's launcher
+  and icon by that class: package/clechecs.desktop names the same one in StartupWMClass.
+  Without this the class is \"java\", because the toolkit is started here by
+  Platform/startup, not by Application/launch, which would have named it. The class is
+  JavaFX-internal, hence the reflection and the catch: failing costs only the dock icon."
+  []
+  (when (str/starts-with? (str/lower-case (System/getProperty "os.name")) "linux")
+    (try
+      (let [c (Class/forName "com.sun.glass.ui.Application")
+            glass (.invoke (.getMethod c "GetApplication" (make-array Class 0)) nil (object-array 0))]
+        (.invoke (.getMethod c "setName" (into-array Class [String])) glass (object-array ["Clechecs"])))
+      (catch Throwable _ nil))))
+
 (defn- build! [saved prefs-file exit-on-close?]
   (Platform/setImplicitExit (boolean exit-on-close?))
+  (name-application!)
   (let [os (.getOutputScaleX (Screen/getPrimary))
         state (atom {:logic (logic/init saved) :window (fit-window (:window saved)) :output-scale os})
         stage (atom nil)

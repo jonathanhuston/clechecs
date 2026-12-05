@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cléchecs
+Comment=Chess with hand-drawn pieces on a 3D board
+Exec="@EXEC@"
+Icon=@ICON@
+Terminal=false
+Categories=Game;BoardGame;
+StartupWMClass=Clechecs

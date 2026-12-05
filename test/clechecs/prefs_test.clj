@@ -30,7 +30,18 @@
     (is (= m (prefs/load-prefs f)))))
 
 (deftest default-location
-  (is (= (io/file (System/getProperty "user.home") "Library" "Application Support" "Clechecs" "prefs.edn")
+  (is (= (io/file "/Users/a" "Library" "Application Support" "Clechecs" "prefs.edn")
+         (prefs/file-for "Mac OS X" "/Users/a" nil)))
+  (is (= (io/file "/Users/a" "Library" "Application Support" "Clechecs" "prefs.edn")
+         (prefs/file-for "Mac OS X" "/Users/a" "/Users/a/.config"))
+      "the Mac keeps its own place even when XDG_CONFIG_HOME is set")
+  (is (= (io/file "/home/a/.config/clechecs/prefs.edn") (prefs/file-for "Linux" "/home/a" nil)))
+  (is (= (io/file "/home/a/.config/clechecs/prefs.edn") (prefs/file-for "Linux" "/home/a" "")))
+  (is (= (io/file "/home/a/.config/clechecs/prefs.edn") (prefs/file-for "Linux" "/home/a" "relative/cfg"))
+      "a relative XDG_CONFIG_HOME is ignored")
+  (is (= (io/file "/cfg/clechecs/prefs.edn") (prefs/file-for "Linux" "/home/a" "/cfg")))
+  (is (= (prefs/file-for (System/getProperty "os.name") (System/getProperty "user.home")
+                         (System/getenv "XDG_CONFIG_HOME"))
          (prefs/default-file))))
 
 (deftest computer-vs-computer-mode-is-saved

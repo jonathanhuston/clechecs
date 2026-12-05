@@ -1,6 +1,8 @@
 (ns build
-  "Packaging: `clojure -Srepro -T:build package` makes target/dist/Cléchecs.app.
-  Other entry points: clean, uber, icon, and release (a signed, notarised app and its zip;
+  "Packaging: `clojure -Srepro -T:build package` makes target/dist/Cléchecs.app on a Mac and
+  the folder target/dist/Clechecs (launcher: bin/Clechecs) on Linux.
+  Other entry points: clean, uber, icon, install (Linux: put the packaged app in the home folder
+  with a desktop entry; see `install`) and release (Mac: a signed, notarised app and its zip;
   see `release`)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
@@ -21,7 +23,14 @@
 (def jar-file "target/clechecs.jar")
 (def input-dir "target/jp-input")
 (def dist-dir "target/dist")
+(def runtime-dir "target/runtime")
 (def icon-file "package/Clechecs.icns")
+(def linux-icon-file "package/Clechecs.png")
+(def desktop-template "package/clechecs.desktop")
+
+(def ^:private os (str/lower-case (System/getProperty "os.name")))
+(def ^:private mac? (str/starts-with? os "mac"))
+(def ^:private linux? (str/starts-with? os "linux"))
 ;; Trimmed runtime (jpackage's default, the whole JDK, makes a 146 MB app; this one 91 MB).
 ;; Derived with `jdeps --ignore-missing-deps --print-module-deps --multi-release 27 target/clechecs.jar`;
 ;; jlink adds the transitive requirements (java.datatransfer, java.xml, java.prefs,
@@ -95,18 +104,14 @@
 ;; package/resources/Info.plist is jpackage's own app plist template with two changes: the
 ;; NSMicrophoneUsageDescription entry is removed (a chess app never records), and CFBundleName and
 ;; CFBundleDisplayName are spelled out as "Cléchecs" (see `launcher-name` above).
-(defn package
+(defn- package-mac
   "Build target/dist/Cléchecs.app. With `:identity` (a \"Developer ID Application: Name (TEAM)\"
   certificate in the keychain) the app and the native libraries in its jar are signed with it,
   with the hardened runtime, ready for notarisation; without it the app is ad-hoc signed, which
   is enough to run it on the Mac that built it."
   [{:keys [identity]}]
-  (clean nil)
-  (uber nil)
   (when identity (sign-natives-in-jar! identity))
   (when-not (.exists (io/file icon-file)) (icon nil))
-  (b/delete {:path input-dir})
-  (b/copy-file {:src jar-file :target (str input-dir "/clechecs.jar")})
   (b/delete {:path (str dist-dir "/" app-name ".app")})
   (b/delete {:path (str dist-dir "/" launcher-name ".app")})
   (run-tool!
@@ -141,6 +146,110 @@
     (println "built" (str app))
     app))
 
+(defn- jdk-home
+  "The JDK that `tool` on the PATH belongs to (symbolic links followed), or nil."
+  [tool]
+  (some (fn [dir]
+          (let [f (io/file dir tool)]
+            (when (.canExecute f)
+              (-> f .toPath (.toRealPath (make-array java.nio.file.LinkOption 0))
+                  .getParent .getParent .toFile))))
+        (str/split (System/getenv "PATH") (re-pattern java.io.File/pathSeparator))))
+
+(defn- link-runtime!
+  "Make the trimmed Java runtime in `dir`, with the jlink options jpackage itself uses.
+  jpackage is not left to do this because it fails on a distribution's JDK: Fedora's, for one,
+  ships without the jmods folder, so jlink links from the running JDK's own files, and it
+  refuses to when the distribution has edited one of them (conf/security/java.security, for
+  the system-wide crypto policy) unless told to accept that. The edited file then names others
+  that jlink leaves behind, and a runtime holding it fails to start JavaFX; Fedora keeps the
+  original beside it as java.security.upstream, which is put in its place here."
+  [dir]
+  (b/delete {:path dir})
+  (let [home (jdk-home "jlink")
+        jmods? (and home (.isDirectory (io/file home "jmods")))]
+    (run-tool!
+     (into ["jlink" "--output" dir "--add-modules" modules
+            "--strip-native-commands" "--strip-debug" "--no-man-pages" "--no-header-files"]
+           (when-not jmods? ["--ignore-modified-runtime"])))
+    (let [upstream (io/file home "conf" "security" "java.security.upstream")]
+      (when (and home (not jmods?) (.exists upstream))
+        (b/copy-file {:src (str upstream) :target (str dir "/conf/security/java.security")})))))
+
+;; No --resource-dir here: package/resources holds only the Mac's Info.plist. -Dprism.order=es2
+;; is passed all the same; ES2 is the only hardware pipeline JavaFX has on Linux.
+(defn- package-linux
+  "Build the folder target/dist/Clechecs: the launcher bin/Clechecs, and under lib/ the jar, the
+  icon and a trimmed Java runtime. It runs from wherever it is put; `install` puts it in the
+  home folder."
+  []
+  (when-not (.exists (io/file linux-icon-file)) (icon nil))
+  (let [app (io/file dist-dir launcher-name)]
+    (b/delete {:path (str app)})
+    (link-runtime! runtime-dir)
+    (run-tool!
+     ["jpackage" "--type" "app-image"
+      "--name" launcher-name
+      "--app-version" version
+      "--copyright" "© 2026 Jonathan Huston"
+      "--icon" linux-icon-file
+      "--input" input-dir
+      "--main-jar" "clechecs.jar"
+      "--main-class" "clechecs.main"
+      "--java-options" "--enable-native-access=ALL-UNNAMED"
+      "--java-options" "-Dprism.order=es2"
+      "--runtime-image" runtime-dir
+      "--dest" dist-dir])
+    (println "built" (str app))
+    app))
+
+(defn package
+  "Build the app for the machine this runs on, with its own trimmed Java runtime: on a Mac
+  target/dist/Cléchecs.app (see `package-mac` for `:identity`), on Linux the folder
+  target/dist/Clechecs (see `package-linux`)."
+  [opts]
+  (when-not (or mac? linux?)
+    (binding [*out* *err*] (println "package knows macOS and Linux, not" (System/getProperty "os.name")))
+    (System/exit 2))
+  (clean nil)
+  (uber nil)
+  (b/delete {:path input-dir})
+  (b/copy-file {:src jar-file :target (str input-dir "/clechecs.jar")})
+  (if mac? (package-mac opts) (package-linux)))
+
+(defn- xdg-dir
+  "The folder an XDG variable names, or its default under the home folder."
+  ^java.io.File [variable & default]
+  (let [v (System/getenv variable)]
+    (if (and v (.isAbsolute (io/file v)))
+      (io/file v)
+      (apply io/file (System/getProperty "user.home") default))))
+
+(defn install
+  "Linux: package the app and put it in the home folder, so that it starts from the applications
+  menu and can be pinned to the dock:
+     ~/.local/share/clechecs/                       the app (replaced if already there)
+     ~/.local/share/applications/clechecs.desktop   its desktop entry, from package/clechecs.desktop
+  (under $XDG_DATA_HOME instead, when that is set). Preferences are not touched."
+  [opts]
+  (when-not linux?
+    (binding [*out* *err*] (println "install is for Linux; on a Mac, drag the app to Applications"))
+    (System/exit 2))
+  (let [app      (package opts)
+        data     (xdg-dir "XDG_DATA_HOME" ".local" "share")
+        home     (io/file data "clechecs")
+        desktop  (io/file data "applications" "clechecs.desktop")]
+    (b/delete {:path (str home)})
+    (io/make-parents home)
+    ;; cp -a keeps the launcher and the runtime executable
+    (run-tool! ["cp" "-a" (str app) (str home)])
+    (io/make-parents desktop)
+    (spit desktop (-> (slurp desktop-template)
+                      (str/replace "@EXEC@" (str (io/file home "bin" launcher-name)))
+                      (str/replace "@ICON@" (str (io/file home "lib" (str launcher-name ".png"))))))
+    (println "installed" (str home))
+    (println "wrote" (str desktop))))
+
 (defn- tool-output
   "Run a command, echo what it prints, and return [exit-code output]."
   [cmd]
@@ -165,6 +274,9 @@
   that it opens on other Macs without a warning. Leaves target/dist/Cléchecs.app and
   target/dist/Clechecs-<version>-mac-arm64.zip."
   [{:keys [identity notary-profile] :as opts}]
+  (when-not mac?
+    (binding [*out* *err*] (println "release signs and notarises for the Mac, so it runs only on one"))
+    (System/exit 2))
   (when-not (and identity notary-profile)
     (binding [*out* *err*] (println "release needs :identity and :notary-profile (see its docstring)"))
     (System/exit 2))
