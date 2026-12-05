@@ -1,6 +1,6 @@
 # Cléchecs
 
-A chess program for the Mac, written in [Clojure](https://clojure.org) with [cljfx](https://github.com/cljfx/cljfx) and JavaFX. The pieces are hand-drawn, and stand on a 3D board like cardboard cutouts. You play against the computer, against another person at the same machine, or watch the computer play itself.
+A chess program for the Mac and Linux, written in [Clojure](https://clojure.org) with [cljfx](https://github.com/cljfx/cljfx) and JavaFX. The pieces are hand-drawn, and stand on a 3D board like cardboard cutouts. You play against the computer, against another person at the same machine, or watch the computer play itself.
 
 <img src="docs/screenshots/app-captures.png" width="720" alt="The Cléchecs window: a 3D board of grey and black squares late in a game, with hand-drawn pieces standing on it, and a side panel showing the captured pieces and the list of moves">
 
