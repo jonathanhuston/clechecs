@@ -214,8 +214,12 @@ them by itself.
 | `clojure -Srepro -T:build install` | `~/.local/share/clechecs` and `~/.local/share/applications/clechecs.desktop`. The zip was made again from the folder that was installed, so the two are the same build. |
 
 Not tried on arm64: the full test run with the slow tests, the other scenarios, the engine's
-speed. Not yet seen by Jonathan: the window on the screen, its icon in KDE's launcher and task
-bar, a game.
+speed.
+
+Seen by Jonathan the same day, after the package was published, of the three apps installed
+then (Cléchecs, Cleckers and Desdemona): "all three work like a charm", and then, asked about
+the points still open, "all manual checks pass": the window on the screen, its icon in KDE's
+launcher and task bar, and a game.
 
 ### Published
 
