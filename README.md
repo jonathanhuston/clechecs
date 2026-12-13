@@ -18,7 +18,7 @@ A chess program for the Mac and Linux, written in [Clojure](https://clojure.org)
 
 **To play**, download the app from the [latest release](https://github.com/jonathanhuston/clechecs/releases/latest), unzip it, and drag Cléchecs to your Applications folder. It needs an Apple-silicon Mac and nothing else: no Java, and no security warning, since the app is signed and notarised.
 
-For Linux (x86-64) the same release has a zip too: unzip it anywhere and run `Clechecs/bin/Clechecs`. It needs no Java either.
+For Linux the same release has two zips, `linux-x64` for an x86-64 machine and `linux-arm64` for an ARM one, such as a Mac running Fedora Asahi Remix: unzip the one for your machine anywhere and run `Clechecs/bin/Clechecs`. It needs no Java either. The x64 one was built and tried on Fedora 45 with GNOME, the arm64 one on Fedora Asahi Remix 45 with KDE Plasma.
 
 **To run it from source**, you need an Apple-silicon Mac or a Linux machine, a JDK (it is developed with OpenJDK 27, which includes `jpackage`) and the [Clojure CLI](https://clojure.org/guides/install_clojure).
 
@@ -29,6 +29,8 @@ clojure -Srepro -M:run
 ```
 
 `-Srepro` keeps a user-level `~/.clojure/deps.edn` out of the project's classpath.
+
+On Fedora the JDK is `sudo dnf install java-latest-openjdk-devel`. Fedora's own `clojure` package is the language without the command line tools; those come from the installer on the Clojure page, which takes `--prefix ~/.local` and then needs no root access.
 
 To build a double-clickable app that needs no Java installed:
 
@@ -160,13 +162,14 @@ clojure -Srepro -T:build release \
 
 This signs the app and the JavaFX libraries inside its jar, sends it to Apple, staples the ticket that comes back, and leaves `target/dist/Clechecs-<version>-mac-arm64.zip` ready to publish.
 
-On Linux there is nothing to sign: `clojure -Srepro -T:build release` packages the app and leaves `target/dist/Clechecs-<version>-linux-x64.zip`. Unzipped anywhere, `Clechecs/bin/Clechecs` starts it.
+On Linux there is nothing to sign: `clojure -Srepro -T:build release` packages the app and leaves `target/dist/Clechecs-<version>-linux-x64.zip`, or `-linux-arm64.zip` on an ARM machine. Each is built on a machine of its own kind. Unzipped anywhere, `Clechecs/bin/Clechecs` starts it.
 
 ## Things worth knowing before changing it
 
 - **Two JVM flags.** Any JVM showing the board needs `--enable-native-access=ALL-UNNAMED`, because JavaFX loads native libraries, and `-Dprism.order=es2`, because JavaFX 27's default Metal pipeline on the Mac paints far pieces over near ones. The aliases and the packaged app pass both, and `clechecs.main` chooses ES2 itself if the flag is missing.
 - **The accent.** The app is called Cléchecs, but every file inside the bundle has a plain name. With the accent inside, macOS fails to verify the bundle's signature and shows a generic icon. The build makes `Clechecs.app` and renames it.
 - **The window class on Linux.** A Linux desktop matches a window to its launcher and icon by the window's class. `clechecs.ui.app` sets it to `Clechecs`, and `StartupWMClass` in `package/clechecs.desktop` has to say the same.
+- **The graphics card on Linux.** JavaFX starts its ES2 pipeline only on a card whose driver names a vendor it knows, and Mesa's driver for Apple silicon calls its vendor "Mesa": the window then never opens ("no suitable pipeline found"). `clechecs.main` sets `prism.forceGPU` on Linux, which skips that check. The scripted scenarios under `dev/` do not go through `main`; on such a machine give them `-J-Dprism.forceGPU=true`.
 - **The Java runtime on Linux.** The build runs `jlink` itself instead of leaving it to `jpackage`, which fails on a JDK packaged the way Fedora's is. `link-runtime!` in `build.clj` says why.
 - `docs/risk-check.md` records these and the other things found out the hard way.
 

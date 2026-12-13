@@ -189,3 +189,38 @@ Consequences:
 - **Every JVM that shows the board must run with `-Dprism.order=es2`:** the `:dev` and `:test` aliases set it, and the packaged app's jpackage `--java-options` must too.
 - **It has to be a JVM option:** `System/setProperty` from `-main` is too late, because loading `clechecs.ui.board3d` already initialises Prism's settings.
 - **Shadow blobs:** the blobs are translucent, so they sit in the scene graph before the pieces. They can then never be painted over a piece on any pipeline.
+
+## Linux on arm64: Fedora Asahi Remix, 13 December 2026
+
+On a Mac mini under Fedora Asahi Remix 45 (aarch64, a kernel with 16 KiB pages, KDE Plasma 6.8
+on Wayland, Mesa 26.2.8 on the Apple M1's graphics), in the working folder at `1d10cf4`, by a
+Claude session there at Jonathan's word. The release had a Linux zip for x64 only.
+
+The toolchain: OpenJDK 25.0.5 to run on, and the `jlink` and `jpackage` of OpenJDK 27.0.1
+(`java-latest-openjdk-devel`), both from `dnf`; the Clojure CLI 1.12.8 from its Linux installer
+with `--prefix ~/.local`, because Fedora's `clojure` package is the language jar without the
+command line tools. JavaFX 27.0.1 has `linux-aarch64` jars on Maven Central, and the CLI picked
+them by itself.
+
+| What | Result |
+|---|---|
+| `clojure -Srepro -M:test -e :slow` | 160 tests, 1282 assertions, no failures. |
+| `clojure -Srepro -M:run`, at first | **Failed**: `Error initializing QuantumRenderer: no suitable pipeline found`. The verbose log: `Failed Graphics Hardware Qualifier check. System GPU doesn't meet the es2 pipe requirement`. |
+| Why | On Linux JavaFX starts ES2 only when the driver's vendor string is on its list (AMD, Intel, Nvidia, nouveau, X.Org). Here `glxinfo` gives vendor `Mesa`, renderer `Apple M1 (G13G B1)`, OpenGL 4.6. With `prism.order=es2` there is nothing to fall back to. |
+| The fix | `-Dprism.forceGPU=true` skips the check. `clechecs.main` now sets it on Linux, before any JavaFX class is loaded, unless the command line already did. With it the log shows `Initialized prism pipeline: com.sun.prism.es2.ES2Pipeline` and the window opens. The Mac is not touched. The ThinkPad's Intel card passed the check before, so nothing changes for it, but the x64 package has not been rebuilt or run since. |
+| The picture | `clojure -Srepro -J-Dprism.forceGPU=true -M:dev -m clechecs.demo app <dir>`: the board, the pieces in the right order of depth, the menus, the move list and the trays, as on the Mac. The scenarios do not go through `main`, hence the flag on the command line. |
+| `clojure -Srepro -T:build release` | `target/dist/Clechecs/`, 106 MB, and `Clechecs-1.0.0-linux-arm64.zip`. The jar holds JavaFX's aarch64 libraries only; `link-runtime!` took the path for a JDK without `jmods`, as on the ThinkPad. |
+| The packaged app | `target/dist/Clechecs/bin/Clechecs` ran for twenty seconds, until it was stopped, on its own Java, printing only one GDK warning (`XSetErrorHandler() called with a GDK error trap pushed`). |
+| `clojure -Srepro -T:build install` | `~/.local/share/clechecs` and `~/.local/share/applications/clechecs.desktop`. The zip was made again from the folder that was installed, so the two are the same build. |
+
+Not tried on arm64: the full test run with the slow tests, the other scenarios, the engine's
+speed. Not yet seen by Jonathan: the window on the screen, its icon in KDE's launcher and task
+bar, a game.
+
+### Published
+
+At Jonathan's word the zip was added to release 1.0.0 as `Clechecs-1.0.0-linux-arm64.zip`
+(46,411,415 bytes, SHA-256
+`5b4c59f8209f14c74919f68f5f8e740128d807d084d352630feeda47af4d3eaa`), and the release notes
+and the README now give both Linux zips. It is built from the source after the fix above,
+which is later than the `v1.0.0` tag, as the x64 zip's source also was.
